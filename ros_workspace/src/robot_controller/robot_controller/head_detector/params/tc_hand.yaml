@@ -1,0 +1,6 @@
+/**:
+  ros__parameters:
+    controlled_frame: "mock_hand"
+    parent_of_controlled_frame: "world"
+    start_position: [1.1, 0.0, 1.0]
+    start_orientation_quat: [-0.26430327, 0.27674969, 0.65393444, 0.65262787]

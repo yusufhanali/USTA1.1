@@ -40,11 +40,11 @@ class BreatheAndGazeController(NewController):
         else:
             self.breathe_controller.reset()
 
-    def __init__(self, name = "breathe_and_gazing_controller", do_breathing = True, do_gazing = True):
+    def __init__(self, name = "breathe_and_gazing_controller", do_breathing = True, do_gazing = True, use_fake_target = False):
         super().__init__(name)
 
         self.use_helmet = True
-        self.use_fake_target = False
+        self.use_fake_target = use_fake_target
         self.gaze_target_name = "helmet_face" if self.use_helmet else "exp/head"
         self.gaze_target_name = "gaze_target" if self.use_fake_target else self.gaze_target_name
                     
@@ -96,9 +96,9 @@ class BreatheAndGazeController(NewController):
                     
             if self.do_breathing:
                 self.init_breather()
-                self.breathing_start_time = time.time()
                 self.breathe_controller.reset()
                 
+            self.breathing_gazing_start_time = time.time()
         except Exception as e:
             print("Error in setting breathing and gazing: ", traceback.format_exc())
             self.stop_movement()

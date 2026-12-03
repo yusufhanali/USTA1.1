@@ -1,0 +1,4 @@
+/**:
+  ros__parameters:
+    camera_name: ur5e_overhead
+    image_topic: /hri/overhead/color/image_raw

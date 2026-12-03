@@ -23,7 +23,7 @@ STOP_VIDEO_RECORDING_SIGNAL = "stop_video_recording"
 
 
 # --------------- EXPERIMENT SESSION CONFIGURATION ---------------
-SESSION_TYPE = "adaptive"  # Options: "adaptive", "fast", "slow"
+SESSION_TYPE = "fast"  # Options: "adaptive", "fast", "slow"
 
 BREATHING_PERIOD_FAST = 2.0
 BREATHING_AMPLITUDE_FAST = 1.5

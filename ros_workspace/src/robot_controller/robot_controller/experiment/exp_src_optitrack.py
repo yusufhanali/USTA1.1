@@ -42,8 +42,8 @@ class ExperimentController(BreatheAndGazeController):
         self.handover_take_maf = cf.MovingAverageFilter(window_size=self.control_rate * 1)
         self.object_taken_from_hand = False
     
-    def __init__(self, name = "experiment_controller"):
-        super().__init__(name)
+    def __init__(self, name = "experiment_controller", use_fake_target=True, do_breathing=True, do_gazing=True):
+        super().__init__(name, use_fake_target=use_fake_target, do_breathing=do_breathing, do_gazing=do_gazing)
         
         self.state = 0
         self.prev_state = 0
@@ -57,7 +57,7 @@ class ExperimentController(BreatheAndGazeController):
         
         self.base_avoidance_scaler = cf.LinearScaler(min_input=0.2, max_input=0.4, min_output=3.0, max_output=1)
                 
-        self.get_logger().info("ExperimentController initialized.")
+        self.get_logger().info(f"ExperimentController initialized for {SESSION_TYPE} session.")
     
     def init_log_buffers(self):        
         super().init_log_buffers()
@@ -902,7 +902,7 @@ def demo_machine(ec: ExperimentController = None):
     ec.prev_state = -1
     tick_counter = 0 #TODO: maybe there is a better way for this 
     
-    breathe_duration = 60.0  # seconds
+    breathe_duration = 30.0  # seconds
     start_time = time.time()
     while rclpy.ok():
         joint_velocities = np.zeros(6)
@@ -914,9 +914,9 @@ def demo_machine(ec: ExperimentController = None):
             
             joint_velocities = ec.breathe_and_gaze_step()
         
-            if time.time() - ec.breathing_start_time > breathe_duration:
+            if time.time() - ec.breathing_gazing_start_time > breathe_duration:
                 if not last_breath:
-                    ec.state = 1
+                    ec.state = 5
                 else:
                     ec.state = 5
         
@@ -954,6 +954,7 @@ def demo_machine(ec: ExperimentController = None):
             if placing_csc_executor.exited:
                 ec.open_gripper()
                 placing_csc_executor = None
+                breathe_duration = 600
                 last_breath = True
         
         elif ec.state == 3:
@@ -1006,7 +1007,7 @@ def demo_machine(ec: ExperimentController = None):
         
         ec.publish_velocity_command(joint_velocities)
         ec.ros_rate.sleep() 
-
+ 
 
 def visitor_demo_machine(ec: ExperimentController = None):  
     state_0 = "breathing_gazing"
@@ -1041,7 +1042,7 @@ def visitor_demo_machine(ec: ExperimentController = None):
             
             joint_velocities = ec.breathe_and_gaze_step()
         
-            if time.time() - ec.breathing_start_time > breathe_duration:
+            if time.time() - ec.breathing_gazing_start_time > breathe_duration:
                 if not last_breath:
                     ec.state = 1
                 else:
@@ -1134,11 +1135,12 @@ def visitor_demo_machine(ec: ExperimentController = None):
         
         ec.publish_velocity_command(joint_velocities)
         ec.ros_rate.sleep() 
-  
+
+
 def main(args=None):
     try:
         rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)    
-        experiment_controller = ExperimentController()
+        experiment_controller = ExperimentController(use_fake_target=True, do_breathing=True, do_gazing=True)
         
         controller_spin_thread = threading.Thread(target=spin_thread, args=(experiment_controller,))
         controller_spin_thread.start()
@@ -1151,7 +1153,7 @@ def main(args=None):
         experiment_controller.start_controller(speed=CONTROLLER_SPEED, go_home=True)
                       
         experiment_controller.send_experiment_signal(START_VIDEO_RECORDING_SIGNAL)                      
-        visitor_demo_machine(experiment_controller)        
+        demo_machine(experiment_controller)        
         experiment_controller.send_experiment_signal(STOP_VIDEO_RECORDING_SIGNAL)
         
         experiment_controller.stop_movement()

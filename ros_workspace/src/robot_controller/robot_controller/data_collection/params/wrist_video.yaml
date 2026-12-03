@@ -1,0 +1,4 @@
+/**:
+  ros__parameters:
+    camera_name: ur5e_wrist
+    image_topic: /yifan/wrist/color/image_raw

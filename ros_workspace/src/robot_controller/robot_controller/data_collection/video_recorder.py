@@ -36,7 +36,7 @@ class VideoRecorder(Node):
 			String, EXPERIMENT_SIGNALS_TOPIC, self.signal_callback, 10
 		)
 
-		self.get_logger().info("Waiting for a start signal")
+		self.get_logger().info(f"Camera {self.get_parameter('camera_name').value} waiting for a start signal")
 
 	def start_recording(self):
 		if self.recording:

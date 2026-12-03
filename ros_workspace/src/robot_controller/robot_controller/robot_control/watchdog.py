@@ -31,7 +31,7 @@ class UR5eWatchdog(Node):
     def init_joint_states(self):
         # Get joint states
         self.joint_states_global = {}
-        self.joint_state_sub = self.create_subscription(JointState, 'joint_states', self.joint_state_callback, 10)
+        self.joint_state_sub = self.create_subscription(JointState, 'joint_states', self.joint_state_callback, 1)
         
         while not self.joint_states_global:
             #self.get_logger().info('Waiting for joint states...')
@@ -41,10 +41,10 @@ class UR5eWatchdog(Node):
     def init_velocity_controller(self):
         # Publish velocity commands
         self.velocityCommandReceiverTopic = "watchdog/velocity_commands"
-        self.velocityCommandReceiverSub = self.create_subscription(Float64MultiArray, self.velocityCommandReceiverTopic, self.velocity_command_receiver_callback, 10)
+        self.velocityCommandReceiverSub = self.create_subscription(Float64MultiArray, self.velocityCommandReceiverTopic, self.velocity_command_receiver_callback, 1)
         
         self.velocityControllerTopic = "forward_velocity_controller/commands" # All movements should be done w.r.t. "base", not "base_link" or "world"
-        self.velocityControllerPub = self.create_publisher(Float64MultiArray, self.velocityControllerTopic, 10)
+        self.velocityControllerPub = self.create_publisher(Float64MultiArray, self.velocityControllerTopic, 1)
 
         while not self.velocityControllerPub.get_subscription_count():
             #self.get_logger().info('Waiting for velocity controller to connect...')
@@ -68,6 +68,7 @@ class UR5eWatchdog(Node):
                     homog = linalg_utils.quaternion_to_homogeneous_matrix(tf_quat, tf_trans)
                     #sometimes an error occurs in the tf tree, and the transform from world to base_link is identity. In that case, we need to reinitialize the tfBuffer and tfListener until the tf tree is fixed.
                     if np.equal(homog, np.eye(4)).all():
+                        self.tfListener.unregister()
                         self.tfBuffer = Buffer()
                         self.tfListener = TransformListener(self.tfBuffer, self)
                         can_transform = False   
@@ -82,10 +83,26 @@ class UR5eWatchdog(Node):
                 else:
                     rclpy.spin_once(self)
 
+    def init_acceleration_stuff(self):
+        self.max_joint_accel = np.array([5.0, 4.0, 4.0, 6.0, 6.0, 6.0])  # rad/s^2
+        self.vel_lpf_tau = 0.012  # ~13 Hz continuous LPF (set 0.0 for pure accel clamp)
+        self.filtered_velocities = np.zeros(6)
+        self.prev_velocities = np.zeros(6)
+        self.prev_accel_time = None
+
     def init_camera_parameters(self):
         self.camera_position = self.tfBuffer.lookup_transform("wrist_3_link", "wrist_yifan_camera_link", rclpy.time.Time()).transform.translation
         # lens is offset from the camera's geometrical center at the x axis by +17.5 mm
-        self.camera_position.x -= 0.0175   
+        self.camera_position.x -= 0.0175
+        self.cam_local_points = np.array([
+            [self.camera_position.x - 0.035, self.camera_position.y, self.camera_position.z, 1.0],
+            [self.camera_position.x,         self.camera_position.y, self.camera_position.z, 1.0],
+            [self.camera_position.x + 0.035, self.camera_position.y, self.camera_position.z, 1.0],
+        ])
+        # Unregister TF subscriptions so /tf traffic doesn't jitter the 500 Hz callback
+        self.tfListener.unregister()
+        del self.tfListener
+        del self.tfBuffer 
 
     def init_temp_stuff(self):
         pass
@@ -117,7 +134,6 @@ class UR5eWatchdog(Node):
         
         # Initialize control rate
         self.control_rate = 500 # Hz
-        self.ros_rate = self.create_rate(self.control_rate, self.get_clock())
         
         self.current_jacobian = np.eye(6)
         self.current_jacobian_inverse = np.eye(6)
@@ -135,6 +151,7 @@ class UR5eWatchdog(Node):
         self.init_workspace_stuff()
         self.init_singularity_stuff()
         self.init_wrist1_height_stuff()
+        self.init_acceleration_stuff()
         self.init_temp_stuff()
         self.init_log_buffers()
         
@@ -147,7 +164,6 @@ class UR5eWatchdog(Node):
         
         self.world_to_base_homogeneous = linalg_utils.reverse_homogeneous_matrix(self.base_to_world_homogeneous)
         
-        self.prev_velocities = np.zeros(6)
         self.current_velocity_command = np.zeros(6)
         self.current_position = np.zeros(3)
                         
@@ -159,8 +175,9 @@ class UR5eWatchdog(Node):
 
     def init_log_buffers(self):
         self.joint_velocities_real = []
+        self.joint_velocities_received = []
         self.joint_velocities_sent = []
-        self.log_joint_velocities = False
+        self.log_joint_velocities = True
         
 
     def joint_state_callback(self, msg):
@@ -191,6 +208,11 @@ class UR5eWatchdog(Node):
         vels = np.array(msg.data)
         
         self.current_velocity_command = vels
+        self.current_jacobian = self.get_jacobian_matrix()
+        self.current_jacobian_inverse = np.linalg.pinv(self.current_jacobian, rcond=1e-15)
+        self.current_position = self.get_current_coordinate()
+                  
+        self.constrain_and_publish_velocity_command(self.current_velocity_command.copy())
 
 
     def get_current_coordinate(self):
@@ -228,14 +250,16 @@ class UR5eWatchdog(Node):
         self.get_logger().info("Registered wrist1_height_constraint")
         self.constraint_functions.append(self.workspace_constraint)
         self.get_logger().info("Registered workspace_constraint")
-        self.constraint_functions.append(self.joint_velocity_constraint)
-        self.get_logger().info("Registered joint_velocity_constraint")
-        self.constraint_functions.append(self.joint_limit_constraint)
-        self.get_logger().info("Registered joint_limit_constraint")
         self.constraint_functions.append(self.singularity_constraint)
         self.get_logger().info("Registered singularity_constraint")
         self.constraint_functions.append(self.camera_collision_constraint)
         self.get_logger().info("Registered camera_collision_constraint")
+        #self.constraint_functions.append(self.joint_acceleration_constraint)
+        #self.get_logger().info("Registered joint_acceleration_constraint")
+        self.constraint_functions.append(self.joint_velocity_constraint)
+        self.get_logger().info("Registered joint_velocity_constraint")
+        self.constraint_functions.append(self.joint_limit_constraint)
+        self.get_logger().info("Registered joint_limit_constraint")
         
     def wrist1_height_constraint(self, commanded_velocity):
         min_height = self.wrist1_min_height        
@@ -265,8 +289,6 @@ class UR5eWatchdog(Node):
         self.get_logger().info(f"Wrist1 height constraint activated: Projected wrist1 height ({projected_wrist1_height:.3f}) within caution zone. Scaling downward motion by {scale:.2f}.")
         return altered_velocity
             
-        
-       
     def joint_velocity_constraint(self, commanded_velocity):
         altered_velocity = np.copy(commanded_velocity)
         
@@ -360,20 +382,17 @@ class UR5eWatchdog(Node):
             allowed_limit_scale = limit_scale_max
         elif sigma_current <= self.sigma_critical_threshold:
             allowed_limit_scale = limit_scale_min
+            dt = 0.02
+            q_next = self.get_joint_pos() + commanded_velocity * dt
+            sigma_next = np.linalg.svd(ur5e_kinematics.get_jacobian(q_next.tolist()), compute_uv=False)[-1]
+            if sigma_next <= sigma_current:
+                return np.zeros_like(commanded_velocity)
         else:
             # Smooth interpolation between v_max_near and v_max_normal
             ratio = (sigma_current - self.sigma_critical_threshold) / (self.sigma_caution_threshold - self.sigma_critical_threshold)
             allowed_limit_scale = limit_scale_min + ratio * (limit_scale_max - limit_scale_min)
-        # 3. Check if motion is escaping
-        dt = 0.02
-        q_next = self.get_joint_pos() + commanded_velocity * dt
-        sigma_next = np.linalg.svd(ur5e_kinematics.get_jacobian(q_next.tolist()), compute_uv=False)[-1]
-        
-        if sigma_next <= sigma_current and sigma_current <= self.sigma_critical_threshold:
-            # Moving deeper into critical limit -> absolute stop
-            return np.zeros_like(commanded_velocity)
             
-        # 4. DIRECTION-PRESERVING SPEED CLAMP:
+        # DIRECTION-PRESERVING SPEED CLAMP:
         # If any joint exceeds allowed_speed, scale the ENTIRE vector down uniformly
         
         applied_scale = 1.0
@@ -395,13 +414,6 @@ class UR5eWatchdog(Node):
         
         current_q = self.joint_states_global["pos"]
         
-        # Camera sample points on wrist_3_link
-        cam_local_points = np.array([
-            [self.camera_position.x - 0.035, self.camera_position.y, self.camera_position.z, 1.0],  # Left
-            [self.camera_position.x,         self.camera_position.y, self.camera_position.z, 1.0],  # Center
-            [self.camera_position.x + 0.035, self.camera_position.y, self.camera_position.z, 1.0],  # Right
-        ])
-        
         def calc_min_clearance(q_val):            
             tfs = ur5e_kinematics.get_link_transforms(q_val)
             P_shoulder = tfs[1][:3, 3]
@@ -409,7 +421,7 @@ class UR5eWatchdog(Node):
             P_wrist1 = tfs[3][:3, 3]
             
             min_d = float('inf')
-            for pt in cam_local_points:
+            for pt in self.cam_local_points:
                 P_cam = (tfs[6] @ pt)[:3]
 
                 d_forearm = geometry_utils.point_to_line_distance(P_cam, P_elbow, P_wrist1) - (R_forearm + R_cam)
@@ -470,41 +482,64 @@ class UR5eWatchdog(Node):
         altered_velocity = q_dot_tan + v_n_safe * n
         return altered_velocity
 
+    def joint_acceleration_constraint(self, commanded_velocity):
+        # Pass intentional full-stop straight through and reset state
+        if not np.any(commanded_velocity):
+            self.filtered_velocities = np.zeros(6)
+            self.prev_accel_time = None
+            return np.zeros(6, dtype=float)
 
-    def loop(self):
-        self.get_logger().info("Watchdog loop started.")
+        now = time.perf_counter()
+        if self.prev_accel_time is None or (now - self.prev_accel_time) > 0.05:
+            dt = 1.0 / self.control_rate
+        else:
+            dt = max(1e-4, now - self.prev_accel_time)
+        self.prev_accel_time = now
 
-        while rclpy.ok():
-            self.current_jacobian = self.get_jacobian_matrix()
-            self.current_jacobian_inverse = self.get_inverse_jacobian()
-            self.current_position = self.get_current_coordinate()
-                      
-            self.constrain_and_publish_velocity_command(self.current_velocity_command.copy())
+        # 1. Continuous LPF (smooths sub-limit high-frequency ripple)
+        if self.vel_lpf_tau > 0.0:
+            alpha = dt / (self.vel_lpf_tau + dt)
+            self.filtered_velocities = alpha * commanded_velocity + (1.0 - alpha) * self.filtered_velocities
+            target = self.filtered_velocities
+        else:
+            target = commanded_velocity
 
-            self.ros_rate.sleep()
+        # 2. Continuous acceleration clamp
+        max_dv = self.max_joint_accel * dt
+        dv = np.clip(target - self.prev_velocities, -max_dv, max_dv)
+        altered_velocity = self.prev_velocities + dv
+        return altered_velocity
 
 
     def constrain_and_publish_velocity_command(self, vels):
+        if type(vels) is not np.ndarray:
+                    vels = np.array(vels)
+                    
+        if self.log_joint_velocities:
+            self.joint_velocities_received.append(vels)
+        
         for constraint_func in self.constraint_functions:
             vels = constraint_func(vels)
             
         self.publish_velocity_command(vels)
 
     def publish_velocity_command(self, vels):
-        if type(vels) is not np.ndarray:
-            vels = np.array(vels)
-        
         if self.log_joint_velocities:
             self.joint_velocities_real.append(self.joint_states_global["vels"])
             self.joint_velocities_sent.append(vels)
-         
+        
+        self.prev_velocities = vels.copy()
+        
         vel_msg = Float64MultiArray()
         vel_msg.data = vels
         self.velocityControllerPub.publish(vel_msg)
         
     def stop_movement(self):
+        self.filtered_velocities = np.zeros(6)
+        self.prev_velocities = np.zeros(6)
+        self.prev_accel_time = None
         vel_msg = Float64MultiArray()
-        vel_msg.data = np.array([0, 0, 0, 0, 0, 0])
+        vel_msg.data = np.zeros(6, dtype=float)
         self.velocityControllerPub.publish(vel_msg)
         self.get_logger().info("Movement stopped.")
    
@@ -512,23 +547,40 @@ class UR5eWatchdog(Node):
     def prepare_log_plots(self):
         self.figure_index = 0
         
-        if hasattr(self, 'joint_velocities_sent') and len(self.joint_velocities_sent) > 0:        
+        if hasattr(self, 'joint_velocities_sent') and len(self.joint_velocities_sent) > 0:
+                    if len(self.joint_velocities_received) > len(self.joint_velocities_sent):
+                        self.joint_velocities_received = self.joint_velocities_received[:len(self.joint_velocities_sent)]
+                    
+                    self.joint_velocities_real = np.array(self.joint_velocities_real)  
                     self.joint_velocities_sent = np.array(self.joint_velocities_sent)
-                    self.joint_velocities_real = np.array(self.joint_velocities_real)
+                    self.joint_velocities_received = np.array(self.joint_velocities_received)
+                    
+                    diff_real_sent = self.joint_velocities_real - self.joint_velocities_sent
+                    diff_real_received = self.joint_velocities_real - self.joint_velocities_received
+                    diff_sent_received = self.joint_velocities_sent - self.joint_velocities_received
+                    
                     for i in range(self.joint_velocities_sent.shape[1]):
                         plt.figure(self.figure_index)
                         self.figure_index += 1
-                        plt.subplot(2, 1, 1)
-                        plt.plot(self.joint_velocities_sent[:, i], label=f"Sent Joint {i+1}")
-                        plt.title("Sent Joint Velocities Over Time from Watchdog")
+                        plt.plot(self.joint_velocities_real[:, i], label=f"Real Joint {i+1}", color='orange')
+                        plt.plot(self.joint_velocities_sent[:, i], label=f"Sent Joint {i+1}", color='blue')
+                        plt.plot(self.joint_velocities_received[:, i], label=f"Received Joint {i+1}", color='green')
+                        plt.title("Sent vs Real Joint Velocities Over Time from Watchdog")
                         plt.xlabel("Time Step")
                         plt.ylabel("Velocity (rad/s)")
                         plt.legend()
-                        plt.subplot(2, 1, 2)
-                        plt.plot(self.joint_velocities_real[:, i], label=f"Real Joint {i+1}", color='orange')
-                        plt.title("Real Joint Velocities Over Time from Watchdog")
+                        plt.tight_layout()
+                        #plt.show(block=False)
+                        
+                    for i in range(self.joint_velocities_sent.shape[1]):
+                        plt.figure(self.figure_index)
+                        self.figure_index += 1
+                        plt.plot(diff_real_sent[:, i], label=f"Real - Sent Joint {i+1}", color='purple')
+                        plt.plot(diff_real_received[:, i], label=f"Real - Received Joint {i+1}", color='green')
+                        plt.plot(diff_sent_received[:, i], label=f"Sent - Received Joint {i+1}", color='red')
+                        plt.title("Difference in Joint Velocities Over Time from Watchdog")
                         plt.xlabel("Time Step")
-                        plt.ylabel("Velocity (rad/s)")
+                        plt.ylabel("Velocity Difference (rad/s)")
                         plt.legend()
                         plt.tight_layout()
                         #plt.show(block=False)
@@ -556,10 +608,7 @@ def main(args=None):
         rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)    
         watchdog = UR5eWatchdog()
         
-        watchdog_spin_thread = threading.Thread(target=spin_thread, args=(watchdog,))
-        watchdog_spin_thread.start()
-        
-        watchdog.loop()      
+        rclpy.spin(watchdog) 
 
     except KeyboardInterrupt:
         watchdog.stop_movement()
@@ -571,6 +620,5 @@ def main(args=None):
     watchdog.shutdown_controller()
     
     rclpy.try_shutdown()
-    watchdog_spin_thread.join()
     
     print("\n I will take care of yourself, but you do too \n")

@@ -19,12 +19,17 @@ class TransformController(Node):
     def __init__(self):
         super().__init__('transform_controller')
         
+        self.declare_parameter("controlled_frame", "mock_hand")
+        self.declare_parameter("parent_of_controlled_frame", "world")
+        self.declare_parameter("start_position", [1.1, 0.0, 1.0])
+        self.declare_parameter("start_orientation_quat", [-0.26430327, 0.27674969, 0.65393444, 0.65262787])
+        
         self.broadcaster = TransformBroadcaster(self)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         
-        self.controlled_frame = 'mock_hand'
-        self.parent_of_controlled_frame = 'world'
+        self.controlled_frame = self.get_parameter("controlled_frame").value
+        self.parent_of_controlled_frame = self.get_parameter("parent_of_controlled_frame").value
         self.world_frame = 'world'
         
         self.parent_to_world_transform = None
@@ -38,9 +43,8 @@ class TransformController(Node):
         self.parent_to_world_matrix = linalg_utils.transform_to_matrix(self.parent_to_world_transform)
         
         
-        self.position = [1.1, 0.0, 1.0]  # x, y, z
-        #self.relative_head_orientation = [-1.6007963, -1.5457963, 0.0868] # aerial xyz
-        self.relative_orientation_quat = [-0.26430327, 0.27674969, 0.65393444, 0.65262787]  # xyzw format
+        self.position = self.get_parameter("start_position").value # x, y, z
+        self.relative_orientation_quat = self.get_parameter("start_orientation_quat").value # xyzw format
         self.change_wrt_world = [0.0, 0.0, 0.0]
         
         self.stdin_fd = sys.stdin.fileno()

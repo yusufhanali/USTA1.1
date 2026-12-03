@@ -468,7 +468,7 @@ class NewController(Node):
     def init_joint_states(self):
         # Get joint states
         self.joint_states_global = {}
-        self.joint_state_sub = self.create_subscription(JointState, 'joint_states', self.joint_state_callback, 10)
+        self.joint_state_sub = self.create_subscription(JointState, 'joint_states', self.joint_state_callback, 1)
         
         while not self.joint_states_global:
             #self.get_logger().info('Waiting for joint states...')
@@ -478,7 +478,7 @@ class NewController(Node):
     def init_velocity_controller(self):
         # Publish velocity commands
         self.velocityControllerTopic = "watchdog/velocity_commands" # All movements should be done w.r.t. "base", not "base_link" or "world"
-        self.velocityControllerPub = self.create_publisher(Float64MultiArray, self.velocityControllerTopic, 10)
+        self.velocityControllerPub = self.create_publisher(Float64MultiArray, self.velocityControllerTopic, 1)
         
         while not self.velocityControllerPub.get_subscription_count():
             #self.get_logger().info('Waiting for velocity controller to connect...')
@@ -564,7 +564,6 @@ class NewController(Node):
         self.base_to_x_towards_board = linalg_utils.rot_z_matrix(np.pi/4)
         self.x_towards_board_to_base = linalg_utils.rot_z_matrix(-np.pi/4)
         
-        self.first_movement = True        
         self.prev_velocities = np.zeros(6)
         
         self.home_pos = np.array([-0.8, -1.73, -2.1,  1.1,  1.52, -np.pi])
@@ -638,37 +637,12 @@ class NewController(Node):
         invj = np.linalg.pinv(jacobian, rcond=1e-15)
         return invj
         
-    def filter_joint_velocities(self, joint_velocities):
-        if self.first_movement:
-            self.prev_velocities = joint_velocities
-            self.first_movement = False
-            return joint_velocities
-                
-        max_speed_diffs = np.array([0.0035, 0.0035, 0.0035, 0.0035, 0.0035, 0.0035])
-        critical_speed_diffs = np.array([0.007, 0.007, 0.007, 0.007, 0.007, 0.007])
-        
-        filter_weight = 0.9
-                
-        for j in range(ur5e_kinematics.NUM_OF_JOINTS):
-            change = joint_velocities[j] - self.prev_velocities[j]
-            if abs(change) > max_speed_diffs[j]:
-                joint_velocities[j] = self.prev_velocities[j]*filter_weight + joint_velocities[j]*(1-filter_weight)
-                #joint_velocities[j] = self.prev_velocities[j] + np.sign(change) * max_speed_diffs[j]
-                if abs(joint_velocities[j] - self.prev_velocities[j]) > critical_speed_diffs[j]:
-                    joint_velocities[j] = self.prev_velocities[j] + np.sign(change) * critical_speed_diffs[j] 
-        
-        self.prev_velocities = joint_velocities
-        
-        return joint_velocities
-    
     def publish_velocity_command(self, vels):
         if type(vels) is not np.ndarray:
             vels = np.array(vels)
          
         vels += self.joint_velocity_additive_modifier
-         
-        vels = self.filter_joint_velocities(vels)
-        
+                 
         if self.log_joint_velocities:                              
             self.joint_velocities_sent.append(vels)
             self.joint_velocities_real.append(self.joint_states_global["vels"])
@@ -732,9 +706,8 @@ class NewController(Node):
 
     def stop_movement(self):
         vel_msg = Float64MultiArray()
-        vel_msg.data = np.array([0, 0, 0, 0, 0, 0])
+        vel_msg.data = np.zeros(6, dtype=float)
         self.velocityControllerPub.publish(vel_msg)
-        self.first_movement = True
         self.get_logger().info("Movement stopped.")
        
     def go_to_joint_pos(self, desired_joint_positions, speed=None):

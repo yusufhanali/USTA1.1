@@ -1,6 +1,7 @@
 #!/bin/bash
 
 SESSION_UR5E_BRINGUP="ur5e_bringup"
+PKG_DIR="./src/robot_controller/robot_controller"
 
 # Check if the tmux session already exists
 tmux has-session -t $SESSION_UR5E_BRINGUP 2>/dev/null
@@ -43,36 +44,43 @@ if [ $? != 0 ]; then
 
     tmux select-pane -t 0
     tmux split-window -h -t $SESSION_UR5E_BRINGUP
-    
-    tmux send-keys -t $SESSION_UR5E_BRINGUP "export PYTHONPATH=\"\${PYTHONPATH}:/home/kovan/USTA1.1/ros_workspace/src/robot_controller/robot_controller/\"" C-m    
+
+    tmux send-keys -t $SESSION_UR5E_BRINGUP "export PYTHONPATH=\"\${PYTHONPATH}:/home/kovan/USTA1.1/ros_workspace/src/robot_controller/robot_controller/\"" C-m 
     tmux send-keys -t $SESSION_UR5E_BRINGUP "cd ~/USTA1.1/ros_workspace/" C-m
     tmux send-keys -t $SESSION_UR5E_BRINGUP "source install/setup.bash" C-m
-    tmux send-keys -t $SESSION_UR5E_BRINGUP "ros2 run robot_controller watchdog" C-m
-
+    tmux send-keys -t $SESSION_UR5E_BRINGUP "ros2 run robot_controller transform_controller --ros-args --params-file $PKG_DIR/head_detector/params/tc_head.yaml"
+    
     tmux split-window -h -t $SESSION_UR5E_BRINGUP
 
     tmux send-keys -t $SESSION_UR5E_BRINGUP "cd ~/USTA1.1/ros_workspace/" C-m
     tmux send-keys -t $SESSION_UR5E_BRINGUP "source install/setup.bash" C-m
     tmux send-keys -t $SESSION_UR5E_BRINGUP "ros2 launch robot_controller realsense_launch_both.py"
 
-    tmux split-window -v -t $SESSION_UR5E_BRINGUP
+    tmux split-window -v -l 99% -t $SESSION_UR5E_BRINGUP
 
     tmux send-keys -t $SESSION_UR5E_BRINGUP "export PYTHONPATH=\"\${PYTHONPATH}:/home/kovan/USTA1.1/ros_workspace/src/robot_controller/robot_controller/\"" C-m    
     tmux send-keys -t $SESSION_UR5E_BRINGUP "cd ~/USTA1.1/ros_workspace/" C-m
     tmux send-keys -t $SESSION_UR5E_BRINGUP "source install/setup.bash" C-m
-    tmux send-keys -t $SESSION_UR5E_BRINGUP "ros2 run robot_controller video_recorder --ros-args -p camera_name:=ur5e_wrist -p image_topic:=/yifan/wrist/color/image_raw"
-
-    tmux select-pane -t 1
+    tmux send-keys -t $SESSION_UR5E_BRINGUP "ros2 run robot_controller video_recorder --ros-args --params-file $PKG_DIR/data_collection/params/wrist_video.yaml"
 
     tmux split-window -v -t $SESSION_UR5E_BRINGUP
 
     tmux send-keys -t $SESSION_UR5E_BRINGUP "export PYTHONPATH=\"\${PYTHONPATH}:/home/kovan/USTA1.1/ros_workspace/src/robot_controller/robot_controller/\"" C-m 
     tmux send-keys -t $SESSION_UR5E_BRINGUP "cd ~/USTA1.1/ros_workspace/" C-m
     tmux send-keys -t $SESSION_UR5E_BRINGUP "source install/setup.bash" C-m
-    tmux send-keys -t $SESSION_UR5E_BRINGUP "ros2 run robot_controller video_recorder --ros-args -p camera_name:=ur5e_overhead -p image_topic:=/hri/overhead/color/image_raw"
+    tmux send-keys -t $SESSION_UR5E_BRINGUP "ros2 run robot_controller video_recorder --ros-args --params-file $PKG_DIR/data_collection/params/overhead_video.yaml"
+
+    tmux select-pane -t 1
+
+    tmux split-window -v -t $SESSION_UR5E_BRINGUP
+
+    tmux send-keys -t $SESSION_UR5E_BRINGUP "export PYTHONPATH=\"\${PYTHONPATH}:/home/kovan/USTA1.1/ros_workspace/src/robot_controller/robot_controller/\"" C-m    
+    tmux send-keys -t $SESSION_UR5E_BRINGUP "cd ~/USTA1.1/ros_workspace/" C-m
+    tmux send-keys -t $SESSION_UR5E_BRINGUP "source install/setup.bash" C-m
+    tmux send-keys -t $SESSION_UR5E_BRINGUP "ros2 run robot_controller watchdog" C-m
+
 
     tmux resize-pane -t 2 -y 90%
-    tmux resize-pane -t 4 -y 90%
     
 fi
 # Attach to the tmux session
