@@ -40,14 +40,20 @@ class BreatheAndGazeController(NewController):
         else:
             self.breathe_controller.reset()
 
-    def __init__(self, name = "breathe_and_gazing_controller", do_breathing = True, do_gazing = True, use_fake_target = False):
+    def __init__(self, name = "breathe_and_gazing_controller", do_breathing = True, do_gazing = True, use_helmet = False, use_fake_target = False, use_face_detection = False):
         super().__init__(name)
 
-        self.use_helmet = True
+        self.use_helmet = use_helmet
         self.use_fake_target = use_fake_target
-        self.gaze_target_name = "helmet_face" if self.use_helmet else "exp/head"
-        self.gaze_target_name = "gaze_target" if self.use_fake_target else self.gaze_target_name
-                    
+        self.use_face_detection = use_face_detection
+        self.gaze_target_name = "helmet_face"
+        if use_fake_target:
+            self.gaze_target_name = "gaze_target"
+        if use_face_detection:
+            self.gaze_target_name = "detected_face"
+        if use_helmet:
+            self.gaze_target_name = "helmet_face"
+                            
         self.num_of_breathing_joints = 2  # Breathing with joint 1 and 2 (shoulder and elbow)
         self.num_of_gazing_joints = 4 # All the rest
 
@@ -83,6 +89,7 @@ class BreatheAndGazeController(NewController):
     def set_breathing_gazing(self, go_home=True, go_home_speed=0.3):        
         try:
             self.breathing_task = np.zeros(3)
+            self.breathe_velocities = np.zeros(2)
             self.target_in_base_position = np.zeros(3)
             self.min_dist_to_target = 1.0
             self.waist_limit_scaler = control_and_filters_utils.LinearScaler(min_input=0.5, max_input=1.5, min_output=1.0, max_output=0.1)
@@ -103,7 +110,7 @@ class BreatheAndGazeController(NewController):
             print("Error in setting breathing and gazing: ", traceback.format_exc())
             self.stop_movement()
 
-    def get_gaze_velocities(self, target_position = [0.5, 0.25, 0.4], target_orientation = [0.7071068, 0, 0, 0.7071068], breathing_task = np.zeros(3), waist_ratio = 0.4, joint_limits = np.array([1 , 1.5, 1, 2.5])):
+    def get_gaze_velocities(self, target_position = [0.5, 0.25, 0.4], target_orientation = [0.7071068, 0, 0, 0.7071068], breathing_task = np.zeros(3), breathe_velocities = np.zeros(2), waist_ratio = 0.4, joint_limits = np.array([1.0 , 2.0, 1.0, 2.5])):
         
         waist = 0 # the base joint, the first one
         wrist1 = 0
@@ -131,10 +138,6 @@ class BreatheAndGazeController(NewController):
             dist_to_target = dist_to_target * 0.1 + self.prev_dist_to_target * 0.9
             self.prev_dist_to_target = dist_to_target
             self.gaze_multiplier = 3
-            if self.do_breathing and breathing_task.any():
-                self.gaze_multiplier = (2.5)*dist_to_target + 1.7 # magic
-                freq = self.breathe_controller.freq
-                self.gaze_multiplier /= freq*3  # Slow down gazing when breathing is fast
             
             instant_velocities = breathing_task
             delta_in_base = instant_velocities[:3]
@@ -180,33 +183,47 @@ class BreatheAndGazeController(NewController):
                 w1_to_base_rot = ur5e_kinematics.wrist1_to_base_rotation(self.joint_states_global["pos"])
                 delta_in_w1 = w1_to_base_rot.T @ delta_in_base    
                 
-                base_to_w1 = ur5e_kinematics.base_to_wrist1_transformation(self.joint_states_global["pos"])            
+                base_to_w1 = ur5e_kinematics.base_to_wrist1_transformation(self.joint_states_global["pos"])
                 target_in_w1 = base_to_w1 @ target_to_base
-                target_in_w1_pos = np.array([target_in_w1[0, 3]-delta_in_w1[0], target_in_w1[1, 3]-delta_in_w1[1], 0])                
-                target_in_w1_norm = np.linalg.norm(target_in_w1_pos)
-                if target_in_w1_norm < 1e-4:
-                    target_in_w1_norm = 1e-4
-                var1 = 0.0997 / target_in_w1_norm
-                var2 = -target_in_w1_pos[1]/target_in_w1_norm
-                if var1 >= -1 and var1 <= 1 and var2 >= -1 and var2 <= 1:
+                px, py = target_in_w1[0, 3], target_in_w1[1, 3]
+                target_in_w1_norm = max(1e-4, np.hypot(px, py))
+                d0 = 0.0997
+                var1 = d0 / target_in_w1_norm
+                var2 = -py / target_in_w1_norm
+                if -1.0 <= var1 <= 1.0 and -1.0 <= var2 <= 1.0:
                     wrist1 = np.arccos(var1) - np.arccos(var2)
                 else:
-                    wrist1 = 0
-                #wrist1 = -wrist1 if target_in_w1_pos[0] > 0 else wrist1 #TODO: why did I write this in the first place
+                    wrist1 = 0.0
                 wrist1 = geometry_utils.angular_wrap(wrist1)
-                
+
                 if wrist1 + self.joint_states_global["pos"][3] <= ur5e_kinematics.JOINT_LIMITS[3, 0]:
-                    wrist1 = wrist1 + 2*np.pi
+                    wrist1 = wrist1 + 2 * np.pi
                 elif wrist1 + self.joint_states_global["pos"][3] >= ur5e_kinematics.JOINT_LIMITS[3, 1]:
-                    wrist1 = wrist1 - 2*np.pi
-                                                            
+                    wrist1 = wrist1 - 2 * np.pi
+
                 gazing_velocities[1] = wrist1 * self.gaze_multiplier
-                total_error[1] = wrist1          
+                total_error[1] = wrist1
                 if abs(gazing_velocities[1]) > joint_limits[1]:
                     gazing_velocities[1] = np.sign(gazing_velocities[1]) * joint_limits[1]
                 elif abs(gazing_velocities[1]) < 0.03:
-                    gazing_velocities[1] = 0
-                    total_error[1] = 0
+                    gazing_velocities[1] = 0.0
+                    total_error[1] = 0.0
+
+                wrist1_ff = 0.0
+                if self.do_breathing and (np.any(breathe_velocities) or np.any(breathing_task)):
+                    q_pos = self.joint_states_global["pos"]
+                    th234 = q_pos[1] + q_pos[2] + q_pos[3]
+                    vx_sh, vz_sh = breathing_task[0], breathing_task[1]
+                    vx_w1 = np.cos(th234) * vx_sh + np.sin(th234) * vz_sh
+                    vy_w1 = -np.sin(th234) * vx_sh + np.cos(th234) * vz_sh
+                    r2 = max(1e-4, px * px + py * py)
+                    omega_23 = breathe_velocities[0] + breathe_velocities[1]
+                    s_px = -1.0 if px < 0 else 1.0
+                    wrist1_ff = (
+                        -omega_23
+                        + (-px * vy_w1 + py * vx_w1) / r2
+                        + s_px * (d0 / (r2 * np.sqrt(max(1e-6, r2 - d0 * d0)))) * (px * vx_w1 + py * vy_w1)
+                    )
                     
                 #wrist2
                 base_to_w2 = ur5e_kinematics.base_to_wrist2_transformation(self.joint_states_global["pos"])
@@ -281,7 +298,8 @@ class BreatheAndGazeController(NewController):
                 
                 if self.log_gaze_velocities:
                     self.raw_gaze_velocities.append(gazing_velocities.copy())
-                gazing_velocities = self.gaze_filter.filter(gazing_velocities)
+                gazing_velocities = self.gaze_filter.filter(gazing_velocities).copy()
+                gazing_velocities[1] = np.clip(gazing_velocities[1] + wrist1_ff, -joint_limits[1], joint_limits[1])
                 if self.log_gaze_velocities:
                     self.filtered_gaze_velocities.append(gazing_velocities.copy())
                 #print("Gaze velocities: ", gazing_velocities, "wrist1: ", wrist1, "wrist2: ", wrist2)
@@ -323,6 +341,7 @@ class BreatheAndGazeController(NewController):
         if self.log_breath_forwards:
             self.breath_forwards.append(forward)
         breathe_velocities, self.breathing_task, cx, cz = self.get_breathe_velocities(forward_movement = forward) #wedge_forward.scale((time.time() - start_time)%10))
+        self.breathe_velocities = breathe_velocities
         if self.log_gaze_corrections:
             self.cx_arr.append(cx)
             self.cz_arr.append(cz)
@@ -330,9 +349,16 @@ class BreatheAndGazeController(NewController):
         return breathe_velocities
 
     def gaze_step(self, gaze_target_name=None):
+        gaze_velocities = np.zeros(self.num_of_gazing_joints)
+        
         if gaze_target_name is None:
             gaze_target_name = self.gaze_target_name
-        target_in_world = self.tfBuffer.lookup_transform(self.world, gaze_target_name, rclpy.time.Time())
+            
+        try:
+            target_in_world = self.tfBuffer.lookup_transform(self.world, gaze_target_name, rclpy.time.Time())
+        except:
+            return np.zeros(self.num_of_gazing_joints)
+
         target_position_raw = [target_in_world.transform.translation.x,
                                target_in_world.transform.translation.y,
                                target_in_world.transform.translation.z]
@@ -347,6 +373,7 @@ class BreatheAndGazeController(NewController):
         gaze_velocities, self.target_in_base_position, _ = self.get_gaze_velocities(target_position=target_position,
                                                                                                    target_orientation=target_orientation,
                                                                                                    breathing_task=np.array([self.breathing_task[0], 0.0, self.breathing_task[1]]),
+                                                                                                   breathe_velocities=self.breathe_velocities,
                                                                                                    waist_ratio=0.5
                                                                                                    )
         

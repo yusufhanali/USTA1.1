@@ -85,7 +85,7 @@ class UR5eWatchdog(Node):
 
     def init_acceleration_stuff(self):
         self.max_joint_accel = np.array([5.0, 4.0, 4.0, 6.0, 6.0, 6.0])  # rad/s^2
-        self.vel_lpf_tau = 0.012  # ~13 Hz continuous LPF (set 0.0 for pure accel clamp)
+        self.vel_lpf_tau = 0.01  # ~16 Hz continuous LPF (set 0.0 for pure accel clamp)
         self.filtered_velocities = np.zeros(6)
         self.prev_velocities = np.zeros(6)
         self.prev_accel_time = None
@@ -254,8 +254,8 @@ class UR5eWatchdog(Node):
         self.get_logger().info("Registered singularity_constraint")
         self.constraint_functions.append(self.camera_collision_constraint)
         self.get_logger().info("Registered camera_collision_constraint")
-        #self.constraint_functions.append(self.joint_acceleration_constraint)
-        #self.get_logger().info("Registered joint_acceleration_constraint")
+        self.constraint_functions.append(self.joint_acceleration_constraint)
+        self.get_logger().info("Registered joint_acceleration_constraint")
         self.constraint_functions.append(self.joint_velocity_constraint)
         self.get_logger().info("Registered joint_velocity_constraint")
         self.constraint_functions.append(self.joint_limit_constraint)

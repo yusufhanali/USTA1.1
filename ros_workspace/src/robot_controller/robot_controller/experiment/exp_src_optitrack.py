@@ -32,18 +32,19 @@ class ExperimentController(BreatheAndGazeController):
             self.hand_frame = "mock_hand"
         self.hand_position_smoother = cf.VectorLinearFilter(alpha=0.1, dimension=3)
         
-        while not self.tfBuffer.can_transform(self.world, self.hand_frame, rclpy.time.Time()):
-            self.init_tf()
-            self.get_logger().warn(f"Waiting for TF transform from {self.world} to {self.hand_frame}...")
-            time.sleep(1.0)
+        if self.use_helmet:
+            while not self.tfBuffer.can_transform(self.world, self.hand_frame, rclpy.time.Time()):
+                self.init_tf()
+                self.get_logger().warn(f"Waiting for TF transform from {self.world} to {self.hand_frame}...")
+                time.sleep(1.0)
         
         self.hand_position_smoother.set_value(self.get_hand_position_in_world()/self.hand_position_smoother.alpha)
         
         self.handover_take_maf = cf.MovingAverageFilter(window_size=self.control_rate * 1)
         self.object_taken_from_hand = False
     
-    def __init__(self, name = "experiment_controller", use_fake_target=True, do_breathing=True, do_gazing=True):
-        super().__init__(name, use_fake_target=use_fake_target, do_breathing=do_breathing, do_gazing=do_gazing)
+    def __init__(self, name = "experiment_controller", use_fake_target=False, use_face_detection=True, do_breathing=True, do_gazing=True):
+        super().__init__(name, use_fake_target=use_fake_target, use_face_detection=use_face_detection, do_breathing=do_breathing, do_gazing=do_gazing)
         
         self.state = 0
         self.prev_state = 0
@@ -1137,6 +1138,40 @@ def visitor_demo_machine(ec: ExperimentController = None):
         ec.ros_rate.sleep() 
 
 
+def breathing_gazing_demo_machine(ec: ExperimentController = None):
+    state_0 = "breathing_gazing"
+            
+    ec.state = 0
+    ec.prev_state = -1
+    
+    breathe_duration = 180.0  # seconds
+    while rclpy.ok():
+        joint_velocities = np.zeros(6)
+        
+        if ec.state == 0:
+            if ec.prev_state != ec.state:
+                ec.prev_state = ec.state
+                ec.set_breathing_gazing(go_home=False)
+            
+            joint_velocities = ec.breathe_and_gaze_step()
+        
+            if time.time() - ec.breathing_gazing_start_time > breathe_duration:
+                    ec.state = 5
+        
+        
+        elif ec.state == 5:
+            ec.stop_movement()
+            return
+        
+        if ec.prev_state != ec.state:
+            ec.get_logger().info(f"Transitioning to state: {ec.state}")
+            ec.stop_movement()  # Stop movement on state transition
+            joint_velocities = np.zeros(6)
+        
+        ec.publish_velocity_command(joint_velocities)
+        ec.ros_rate.sleep() 
+        
+        
 def main(args=None):
     try:
         rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)    
@@ -1153,7 +1188,7 @@ def main(args=None):
         experiment_controller.start_controller(speed=CONTROLLER_SPEED, go_home=True)
                       
         experiment_controller.send_experiment_signal(START_VIDEO_RECORDING_SIGNAL)                      
-        demo_machine(experiment_controller)        
+        breathing_gazing_demo_machine(experiment_controller)        
         experiment_controller.send_experiment_signal(STOP_VIDEO_RECORDING_SIGNAL)
         
         experiment_controller.stop_movement()
