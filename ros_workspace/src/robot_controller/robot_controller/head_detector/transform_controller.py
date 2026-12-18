@@ -48,8 +48,8 @@ class TransformController(Node):
         self.change_wrt_world = [0.0, 0.0, 0.0]
         
         self.stdin_fd = sys.stdin.fileno()
-        self.translation_step = 0.01  #0.0001
-        self.translation_delta = 0.01 #0.0001
+        self.translation_step = 0.00001  #0.0001
+        self.translation_delta = 0.00001 #0.0001
         self.rotation_step = 0.0001
             
         self.publish_timer = self.create_timer(0.1, self.publish_tf)

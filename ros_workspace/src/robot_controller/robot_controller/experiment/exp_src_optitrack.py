@@ -43,8 +43,8 @@ class ExperimentController(BreatheAndGazeController):
         self.handover_take_maf = cf.MovingAverageFilter(window_size=self.control_rate * 1)
         self.object_taken_from_hand = False
     
-    def __init__(self, name = "experiment_controller", use_fake_target=False, use_face_detection=True, do_breathing=True, do_gazing=True):
-        super().__init__(name, use_fake_target=use_fake_target, use_face_detection=use_face_detection, do_breathing=do_breathing, do_gazing=do_gazing)
+    def __init__(self, name = "experiment_controller", use_helmet=True, use_fake_target=False, use_face_detection=False, do_breathing=True, do_gazing=True):
+        super().__init__(name, use_helmet=use_helmet, use_fake_target=use_fake_target, use_face_detection=use_face_detection, do_breathing=do_breathing, do_gazing=do_gazing)
         
         self.state = 0
         self.prev_state = 0
@@ -146,7 +146,7 @@ class ExperimentController(BreatheAndGazeController):
         #self.publish_arrow(start_pos=frame_position_in_world, end_pos=frame_position_in_world + 0.5 * frame_orientation_in_world[:, 0], frame="world", id=64, color=(1.0, 0.0, 0.0, 1.0))
         #self.publish_arrow(start_pos=frame_position_in_world, end_pos=frame_position_in_world + 0.5 * frame_orientation_in_world[:, 1], frame="world", id=65, color=(0.0, 1.0, 0.0, 1.0))
         #self.publish_arrow(start_pos=frame_position_in_world, end_pos=frame_position_in_world + 0.5 * frame_orientation_in_world[:, 2], frame="world", id=66, color=(0.0, 0.0, 1.0, 1.0))
-        self.publish_ball(frame_position_in_world, frame="world", marker_id=67, color=(1.0, 1.0, 0.0, 1.0))
+        #self.publish_ball(frame_position_in_world, frame="world", marker_id=67, color=(1.0, 1.0, 0.0, 1.0))
         
         frame_orientation_in_world = R.from_matrix(frame_orientation_in_world).as_quat()
         
@@ -284,6 +284,7 @@ class ExperimentController(BreatheAndGazeController):
         Returns:
             np.array: The corrected position.        
         """
+        return object_position  # Currently bypassing correction since new calibration seems to have fixed the issue. Uncomment below if needed.
         
         corrected_poisiton = object_position + np.array([0.0035, 0.025, 0.016])
 
@@ -387,7 +388,7 @@ class ExperimentController(BreatheAndGazeController):
                     
                     if self.is_object_holdable(marker_position, hand_position):
                         self.get_logger().info(f"Found object to pick up: {marker_frame} at position {marker_position}")
-                        self.publish_ball(marker_position, frame=self.world, marker_id=99, color=(1.0, 0.0, 0.0, 1.0))
+                        #self.publish_ball(marker_position, frame=self.world, marker_id=99, color=(1.0, 0.0, 0.0, 1.0))
                         return marker_position
                         
         except Exception as e:
@@ -812,14 +813,17 @@ def observer(experiment_controller: ExperimentController = None, frequency: int 
     human_distance_speed_scaler = cf.LinearScaler(min_input=1.2, max_input=2.4, min_output=0.3, max_output=1.0)
     speed_scale_smoother = cf.LinearFilter(alpha=0.5)
     def speed_setter():
-        human_position_in_base = experiment_controller.tfBuffer.lookup_transform(experiment_controller.base, experiment_controller.gaze_target_name, rclpy.time.Time())
-        human_position_in_base = np.array([human_position_in_base.transform.translation.x,
-                                           human_position_in_base.transform.translation.y])
-        distance_to_human = np.linalg.norm(human_position_in_base)
-        
-        speed_scale = human_distance_speed_scaler.scale(distance_to_human)
-        speed_scale = speed_scale_smoother.filter(speed_scale)
-        experiment_controller.scale_speeds(speed_scale)   
+        try:
+            human_position_in_base = experiment_controller.tfBuffer.lookup_transform(experiment_controller.base, experiment_controller.gaze_target_name, rclpy.time.Time())
+            human_position_in_base = np.array([human_position_in_base.transform.translation.x,
+                                            human_position_in_base.transform.translation.y])
+            distance_to_human = np.linalg.norm(human_position_in_base)
+            
+            speed_scale = human_distance_speed_scaler.scale(distance_to_human)
+            speed_scale = speed_scale_smoother.filter(speed_scale)
+            experiment_controller.scale_speeds(speed_scale)
+        except:
+            pass
     
     is_adaptive = SESSION_TYPE == "adaptive"
     is_hand_avoidant = False
@@ -1175,7 +1179,7 @@ def breathing_gazing_demo_machine(ec: ExperimentController = None):
 def main(args=None):
     try:
         rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)    
-        experiment_controller = ExperimentController(use_fake_target=True, do_breathing=True, do_gazing=True)
+        experiment_controller = ExperimentController(do_breathing=True, do_gazing=True)
         
         controller_spin_thread = threading.Thread(target=spin_thread, args=(experiment_controller,))
         controller_spin_thread.start()
@@ -1188,7 +1192,7 @@ def main(args=None):
         experiment_controller.start_controller(speed=CONTROLLER_SPEED, go_home=True)
                       
         experiment_controller.send_experiment_signal(START_VIDEO_RECORDING_SIGNAL)                      
-        breathing_gazing_demo_machine(experiment_controller)        
+        visitor_demo_machine(experiment_controller)        
         experiment_controller.send_experiment_signal(STOP_VIDEO_RECORDING_SIGNAL)
         
         experiment_controller.stop_movement()

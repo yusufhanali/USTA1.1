@@ -1,0 +1,6 @@
+/**:
+  ros__parameters:
+    controlled_frame: "base_link"
+    parent_of_controlled_frame: "world"
+    start_position: [1.735626, 0.114383, 0.760571]
+    start_orientation_quat: [-0.0000209, -0.0066782, 0.3924238, 0.9197603]

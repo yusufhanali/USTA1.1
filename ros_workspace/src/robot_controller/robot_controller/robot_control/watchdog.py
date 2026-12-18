@@ -155,11 +155,11 @@ class UR5eWatchdog(Node):
         self.init_temp_stuff()
         self.init_log_buffers()
         
-        self.base_to_world_homogeneous = np.array([ # WAS THIS WRONG BEFORE??? THE SIGNS ARE OPPOSITE NOW, LOOK INTO IT
-            [-0.7071068, 0.7071068, 0.0, 1.7513],
-            [-0.7071068, -0.7071068, 0.0, 0.0955],
-            [0.0, 0.0, 1.0, 0.7347],
-            [0.0, 0.0, 0.0, 1.0]
+        self.base_to_world_homogeneous = np.array([
+            [-0.6919179, 0.7218714, -0.0123010, 1.7356259],
+            [-0.7218720, -0.6920071, -0.0052030, 0.1143832],
+            [-0.0122683, 0.0052797, 0.9999108, 0.7605711],
+            [ 0.0000000, 0.0000000, 0.0000000, 1.0000000]
         ])
         
         self.world_to_base_homogeneous = linalg_utils.reverse_homogeneous_matrix(self.base_to_world_homogeneous)

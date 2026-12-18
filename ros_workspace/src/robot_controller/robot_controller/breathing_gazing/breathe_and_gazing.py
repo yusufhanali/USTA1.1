@@ -59,6 +59,11 @@ class BreatheAndGazeController(NewController):
 
         self.prev_dist_to_target = 0
         self.gaze_filter = control_and_filters_utils.LinearFilter(alpha=0.05)
+        self.target_pos_alpha = 0.04   # ~3.3 Hz LPF at 500 Hz
+        self.target_quat_alpha = 0.03  # ~2.4 Hz quaternion NLERP LPF
+        self.target_position_smoother = control_and_filters_utils.VectorLinearFilter(alpha=self.target_pos_alpha, dimension=3)
+        self.target_filter_initialized = False
+        self.filtered_target_quat = None
         
         self.breathe_controller = None
         
@@ -94,7 +99,10 @@ class BreatheAndGazeController(NewController):
             self.min_dist_to_target = 1.0
             self.waist_limit_scaler = control_and_filters_utils.LinearScaler(min_input=0.5, max_input=1.5, min_output=1.0, max_output=0.1)
             self.forward_smoother = control_and_filters_utils.LinearFilter(alpha=0.3)
-            self.target_position_smoother = control_and_filters_utils.VectorLinearFilter(alpha=0.2, dimension=3)
+            self.target_position_smoother = control_and_filters_utils.VectorLinearFilter(alpha=self.target_pos_alpha, dimension=3)
+            self.target_filter_initialized = False
+            self.filtered_target_quat = None
+            self.gaze_filter.reset()
             
             self.gripper.close_async()
             
@@ -109,6 +117,13 @@ class BreatheAndGazeController(NewController):
         except Exception as e:
             print("Error in setting breathing and gazing: ", traceback.format_exc())
             self.stop_movement()
+
+    @staticmethod
+    def _soft_deadzone_and_clamp(vel, err, limit, deadband=0.03):
+        if abs(vel) <= deadband:
+            return 0.0, 0.0
+        vel_out = float(np.clip(np.sign(vel) * (abs(vel) - deadband), -limit, limit))
+        return vel_out, err
 
     def get_gaze_velocities(self, target_position = [0.5, 0.25, 0.4], target_orientation = [0.7071068, 0, 0, 0.7071068], breathing_task = np.zeros(3), breathe_velocities = np.zeros(2), waist_ratio = 0.4, joint_limits = np.array([1.0 , 2.0, 1.0, 2.5])):
         
@@ -138,11 +153,7 @@ class BreatheAndGazeController(NewController):
             dist_to_target = dist_to_target * 0.1 + self.prev_dist_to_target * 0.9
             self.prev_dist_to_target = dist_to_target
             self.gaze_multiplier = 3
-            
-            instant_velocities = breathing_task
-            delta_in_base = instant_velocities[:3]
-            #delta_in_base *= 0 # Comment this line to enable gazing
-                    
+                                
             gazing_velocities = np.zeros(self.num_of_gazing_joints)
             
             try:
@@ -169,20 +180,15 @@ class BreatheAndGazeController(NewController):
                                 
                 waist_limit = self.waist_limit_scaler.scale(abs(waist))
                                 
-                gazing_velocities[0] = waist * self.gaze_multiplier * waist_ratio
-                total_error[0] = waist * waist_ratio
-                if abs(gazing_velocities[0]) > waist_limit:
-                    gazing_velocities[0] = np.sign(gazing_velocities[0]) * waist_limit
-                elif abs(gazing_velocities[0]) < 0.03:
-                    gazing_velocities[0] = 0
-                    total_error[0] = 0
+                gazing_velocities[0], total_error[0] = self._soft_deadzone_and_clamp(
+                    waist * self.gaze_multiplier * waist_ratio,
+                    waist * waist_ratio,
+                    waist_limit,
+                )
                 
                 #gazing_velocities[0] *= 0.4 # retards waist movement, makes it less aggressive. 
                 
-                #wrist1
-                w1_to_base_rot = ur5e_kinematics.wrist1_to_base_rotation(self.joint_states_global["pos"])
-                delta_in_w1 = w1_to_base_rot.T @ delta_in_base    
-                
+                #wrist1                
                 base_to_w1 = ur5e_kinematics.base_to_wrist1_transformation(self.joint_states_global["pos"])
                 target_in_w1 = base_to_w1 @ target_to_base
                 px, py = target_in_w1[0, 3], target_in_w1[1, 3]
@@ -201,19 +207,17 @@ class BreatheAndGazeController(NewController):
                 elif wrist1 + self.joint_states_global["pos"][3] >= ur5e_kinematics.JOINT_LIMITS[3, 1]:
                     wrist1 = wrist1 - 2 * np.pi
 
-                gazing_velocities[1] = wrist1 * self.gaze_multiplier
-                total_error[1] = wrist1
-                if abs(gazing_velocities[1]) > joint_limits[1]:
-                    gazing_velocities[1] = np.sign(gazing_velocities[1]) * joint_limits[1]
-                elif abs(gazing_velocities[1]) < 0.03:
-                    gazing_velocities[1] = 0.0
-                    total_error[1] = 0.0
+                gazing_velocities[1], total_error[1] = self._soft_deadzone_and_clamp(
+                    wrist1 * self.gaze_multiplier,
+                    wrist1,
+                    joint_limits[1],
+                )
 
                 wrist1_ff = 0.0
                 if self.do_breathing and (np.any(breathe_velocities) or np.any(breathing_task)):
                     q_pos = self.joint_states_global["pos"]
                     th234 = q_pos[1] + q_pos[2] + q_pos[3]
-                    vx_sh, vz_sh = breathing_task[0], breathing_task[1]
+                    vx_sh, vz_sh = breathing_task[0], breathing_task[2]
                     vx_w1 = np.cos(th234) * vx_sh + np.sin(th234) * vz_sh
                     vy_w1 = -np.sin(th234) * vx_sh + np.cos(th234) * vz_sh
                     r2 = max(1e-4, px * px + py * py)
@@ -240,61 +244,61 @@ class BreatheAndGazeController(NewController):
                 wrist2 = -wrist2 if target_in_w2_pos[0] > 0 else wrist2
                 wrist2 = geometry_utils.angular_wrap(wrist2)
                 
-                gazing_velocities[2] = wrist2 * self.gaze_multiplier * (1 - waist_ratio)
-                total_error[2] = wrist2 * (1 - waist_ratio)
-                if abs(gazing_velocities[2]) > joint_limits[2]:
-                    gazing_velocities[2] = np.sign(gazing_velocities[2]) * joint_limits[2]
-                elif abs(gazing_velocities[2]) < 0.03:
-                    gazing_velocities[2] = 0
-                    total_error[2] = 0
+                gazing_velocities[2], total_error[2] = self._soft_deadzone_and_clamp(
+                    wrist2 * self.gaze_multiplier * (1 - waist_ratio),
+                    wrist2 * (1 - waist_ratio),
+                    joint_limits[2],
+                )
                 #gazing_velocities[2] *= 0.5 # retards wrist2 movement, makes it less aggressive.
                 
-                #wrist3 (wrist3 is also eef)
-                base_to_w3 = ur5e_kinematics.get_inverse_ee_transformation(self.joint_states_global["pos"])
-                target_in_w3 = base_to_w3 @ target_to_base
-                target_in_w3_y = np.array([target_in_w3[0, 1], target_in_w3[1, 1], 0])
-                target_in_w3_y_norm = np.linalg.norm(target_in_w3_y)
-                var1 = target_in_w3_y[1]/target_in_w3_y_norm
-                if var1 >= -1 and var1 <= 1:
-                    wrist3 = np.arccos(var1)
+                if not self.use_face_detection:
+                    #wrist3 (wrist3 is also eef)
+                    base_to_w3 = ur5e_kinematics.get_inverse_ee_transformation(self.joint_states_global["pos"])
+                    target_in_w3 = base_to_w3 @ target_to_base
+                    target_in_w3_y = np.array([target_in_w3[0, 1], target_in_w3[1, 1], 0])
+                    target_in_w3_y_norm = np.linalg.norm(target_in_w3_y)
+                    var1 = target_in_w3_y[1]/target_in_w3_y_norm
+                    if var1 >= -1 and var1 <= 1:
+                        wrist3 = np.arccos(var1)
+                    else:
+                        wrist3 = 0
+                    wrist3 = -wrist3 if target_in_w3_y[0] > 0 else wrist3
+                    wrist3 = geometry_utils.angular_wrap(wrist3)
+                    # --- Limit-aware unwrapping for Wrist 3 (Joint 6) ---
+                    current_q6 = self.joint_states_global["pos"][5]
+                    q6_limits = ur5e_kinematics.JOINT_LIMITS[5]  # [-2*pi, 2*pi]
+                    margin = 0.25  # 15 degrees margin from hard limits
+                    # Check 3 equivalent candidate angles: [e, e + 2pi, e - 2pi]
+                    candidates = [
+                        current_q6 + wrist3,
+                        current_q6 + wrist3 + 2 * np.pi,
+                        current_q6 + wrist3 - 2 * np.pi
+                    ]
+                    # Filter out any candidate that violates joint limits
+                    valid_candidates = [
+                        c for c in candidates 
+                        if (q6_limits[0] + margin) <= c <= (q6_limits[1] - margin)
+                    ]
+                    if valid_candidates:
+                        # Choose candidate closest initial wrist3 value to avoid large jumps
+                        best_target = min(valid_candidates, key=lambda c: abs(c - (current_q6 + wrist3)))
+                        wrist3 = best_target - current_q6
+                    else:
+                        # Fallback: if already trapped near limit, push away from the limit
+                        if current_q6 <= q6_limits[0] + margin:
+                            wrist3 = max(0.1, wrist3)
+                        elif current_q6 >= q6_limits[1] - margin:
+                            wrist3 = min(-0.1, wrist3)
+                                    
+                    gazing_velocities[3], total_error[3] = self._soft_deadzone_and_clamp(
+                        wrist3 * 4,
+                        wrist3,
+                        joint_limits[3],
+                    )
+                    #gazing_velocities[3] *= 0.5 # retards wrist3 movement, makes it less aggressive.                          
                 else:
-                    wrist3 = 0
-                wrist3 = -wrist3 if target_in_w3_y[0] > 0 else wrist3
-                wrist3 = geometry_utils.angular_wrap(wrist3)
-                # --- Limit-aware unwrapping for Wrist 3 (Joint 6) ---
-                current_q6 = self.joint_states_global["pos"][5]
-                q6_limits = ur5e_kinematics.JOINT_LIMITS[5]  # [-2*pi, 2*pi]
-                margin = 0.25  # 15 degrees margin from hard limits
-                # Check 3 equivalent candidate angles: [e, e + 2pi, e - 2pi]
-                candidates = [
-                    current_q6 + wrist3,
-                    current_q6 + wrist3 + 2 * np.pi,
-                    current_q6 + wrist3 - 2 * np.pi
-                ]
-                # Filter out any candidate that violates joint limits
-                valid_candidates = [
-                    c for c in candidates 
-                    if (q6_limits[0] + margin) <= c <= (q6_limits[1] - margin)
-                ]
-                if valid_candidates:
-                    # Choose candidate closest initial wrist3 value to avoid large jumps
-                    best_target = min(valid_candidates, key=lambda c: abs(c - (current_q6 + wrist3)))
-                    wrist3 = best_target - current_q6
-                else:
-                    # Fallback: if already trapped near limit, push away from the limit
-                    if current_q6 <= q6_limits[0] + margin:
-                        wrist3 = max(0.1, wrist3)
-                    elif current_q6 >= q6_limits[1] - margin:
-                        wrist3 = min(-0.1, wrist3)
-                                
-                gazing_velocities[3] = wrist3 * 4
-                total_error[3] = wrist3
-                if abs(gazing_velocities[3]) > joint_limits[3]:
-                    gazing_velocities[3] = np.sign(gazing_velocities[3]) * joint_limits[3]
-                elif abs(gazing_velocities[3]) < 0.03:
                     gazing_velocities[3] = 0
                     total_error[3] = 0
-                #gazing_velocities[3] *= 0.5 # retards wrist3 movement, makes it less aggressive.                          
                 
                 if self.log_gaze_velocities:
                     self.raw_gaze_velocities.append(gazing_velocities.copy())
@@ -359,17 +363,38 @@ class BreatheAndGazeController(NewController):
         except:
             return np.zeros(self.num_of_gazing_joints)
 
-        target_position_raw = [target_in_world.transform.translation.x,
-                               target_in_world.transform.translation.y,
-                               target_in_world.transform.translation.z]
-        target_position = self.target_position_smoother.filter(target_position_raw)
+        target_position_raw = [
+            target_in_world.transform.translation.x,
+            target_in_world.transform.translation.y,
+            target_in_world.transform.translation.z,
+        ]
+        if not self.target_filter_initialized:
+            self.target_position_smoother.set_value(target_position_raw)
+            self.target_filter_initialized = True
+        target_position = self.target_position_smoother.filter(target_position_raw).copy()
         if self.log_target_positions:
             self.raw_target_positions.append(target_position_raw)
             self.filtered_target_positions.append(target_position)
-        target_orientation = [target_in_world.transform.rotation.x,
-                              target_in_world.transform.rotation.y,
-                              target_in_world.transform.rotation.z,
-                              target_in_world.transform.rotation.w]
+
+        q_raw = np.array([
+            target_in_world.transform.rotation.x,
+            target_in_world.transform.rotation.y,
+            target_in_world.transform.rotation.z,
+            target_in_world.transform.rotation.w,
+        ], dtype=float)
+        q_norm = np.linalg.norm(q_raw)
+        q_raw = q_raw / q_norm if q_norm > 1e-8 else np.array([0.0, 0.0, 0.0, 1.0])
+        if self.filtered_target_quat is None:
+            self.filtered_target_quat = q_raw
+        else:
+            if np.dot(q_raw, self.filtered_target_quat) < 0.0:
+                q_raw = -q_raw
+            self.filtered_target_quat = (
+                self.target_quat_alpha * q_raw
+                + (1.0 - self.target_quat_alpha) * self.filtered_target_quat
+            )
+            self.filtered_target_quat /= np.linalg.norm(self.filtered_target_quat)
+        target_orientation = self.filtered_target_quat
         gaze_velocities, self.target_in_base_position, _ = self.get_gaze_velocities(target_position=target_position,
                                                                                                    target_orientation=target_orientation,
                                                                                                    breathing_task=np.array([self.breathing_task[0], 0.0, self.breathing_task[1]]),

@@ -358,7 +358,7 @@ class CubicSplineController():
         desired_rot_speed = self.desired_rot_speed * speed_scale
         
         curr_corr = self.robot.get_current_coordinate()
-        self.robot.publish_arrow(start_pos=curr_corr, end_pos=curr_corr + desired_linear_speed, color=(0.0, 1.0, 0.0, 1.0), id=789)
+        #self.robot.publish_arrow(start_pos=curr_corr, end_pos=curr_corr + desired_linear_speed, color=(0.0, 1.0, 0.0, 1.0), id=789)
         
         desired_speed = np.concatenate((desired_linear_speed, desired_rot_speed))
         desired_speed *= speed_multiplier
@@ -549,12 +549,13 @@ class NewController(Node):
         
         self.init_log_buffers()
         
-        self.base_to_world_homogeneous = np.array([ # WAS THIS WRONG BEFORE??? THE SIGNS ARE OPPOSITE NOW, LOOK INTO IT
-            [-0.7071068, 0.7071068, 0.0, 1.7513],
-            [-0.7071068, -0.7071068, 0.0, 0.0955],
-            [0.0, 0.0, 1.0, 0.7347],
-            [0.0, 0.0, 0.0, 1.0]
-        ])        
+        self.base_to_world_homogeneous = np.array([
+            [-0.6919179, 0.7218714, -0.0123010, 1.7356259],
+            [-0.7218720, -0.6920071, -0.0052030, 0.1143832],
+            [-0.0122683, 0.0052797, 0.9999108, 0.7605711],
+            [ 0.0000000, 0.0000000, 0.0000000, 1.0000000]
+        ])
+   
         self.base_to_world_3x3 = self.base_to_world_homogeneous[:3, :3]
         self.base_position_in_world = self.base_to_world_homogeneous[:3, 3]
         

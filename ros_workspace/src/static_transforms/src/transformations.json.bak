@@ -1,0 +1,92 @@
+{
+    "transformations": [
+        {
+            "parent_frame_id": "world",
+            "child_frame_id": "map_y_up",
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "qx": 0.7071068,
+            "qy": 0.0,
+            "qz": 0.0,
+            "qw": 0.7071068
+        },
+        {
+            "parent_frame_id": "world",
+            "child_frame_id": "base_link",
+            "x": 1.73469,
+            "y": 0.11749,
+            "z": 0.76222,
+            "qx": 0.00363897,
+            "qy": 0.00113779,
+            "qz": 0.385232,
+            "qw": 0.922812
+        },
+        {
+            "parent_frame_id": "wrist_3_link",
+            "child_frame_id": "gripper_tip",
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.1797,
+            "qx": 0.0,
+            "qy": 0.0,
+            "qz": 0.0,
+            "qw": 1.0
+        },
+        {
+            "parent_frame_id": "wrist_3_link",
+            "child_frame_id": "wrist_yifan_camera_link",
+            "x": 0.0197,
+            "y": 0.0776,
+            "z": 0.0257,
+            "qx": 0.4981536,
+            "qy": 0.49781276,
+            "qz": 0.50547622,
+            "qw": -0.49851704
+        },
+        {
+            "parent_frame_id": "world",
+            "child_frame_id": "overhead_hri_camera_link",
+            "x": 0.8506,
+            "y": -1.4575,
+            "z": 2.2328,
+            "qx": -0.26430327,
+            "qy": 0.27674969,
+            "qz": 0.65393444,
+            "qw": 0.65262787
+        },
+        {
+            "parent_frame_id": "base",
+            "child_frame_id": "pick_pose",
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "qx": 0.9238795,
+            "qy": 0.3826834,
+            "qz": 0,
+            "qw": 0
+        },
+        {
+            "parent_frame_id": "base",
+            "child_frame_id": "x_towards_board",
+            "x": 0.0,
+            "y": 0.0,
+            "z": 0.0,
+            "qx": 0,
+            "qy": 0,
+            "qz": -0.3826834,
+            "qw": 0.9238795
+        },
+        {
+            "parent_frame_id": "rigid_body_2",
+            "child_frame_id": "helmet_face",
+            "x": 0.0,
+            "y": -0.135,
+            "z": -0.04,
+            "qx": 0,
+            "qy": 0,
+            "qz": 0,
+            "qw": 1
+        }
+    ]
+}
