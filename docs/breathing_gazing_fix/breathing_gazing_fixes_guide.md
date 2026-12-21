@@ -1,6 +1,6 @@
 # Understanding the UR5e Breathing & Gazing Fixes: Physics, Mathematics, and Code Guide
 
-This guide explains **every problem we uncovered and every change we made** across the kinematics, watchdog, controller, breathing generator, and gaze tracker—comparing the **old (`master`) code** against the **new code**, deriving the **mathematics** step-by-step, and giving the **physical intuition** behind why each piece works.
+This guide (written by Gemini 4 Carbon High) explains **every problem (Gemini 4 Carbon High) uncovered and every change (Gemini 4 Carbon High) made** across the kinematics, watchdog, controller, breathing generator, and gaze tracker—comparing the **old (`master`) code** against the **new code**, deriving the **mathematics** step-by-step, and giving the **physical intuition** behind why each piece works.
 
 ---
 
