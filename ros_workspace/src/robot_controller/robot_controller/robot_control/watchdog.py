@@ -88,7 +88,6 @@ class UR5eWatchdog(Node):
         self.vel_lpf_tau = 0.01  # ~16 Hz continuous LPF (set 0.0 for pure accel clamp)
         self.filtered_velocities = np.zeros(6)
         self.prev_velocities = np.zeros(6)
-        self.prev_accel_time = None
 
     def init_camera_parameters(self):
         self.camera_position = self.tfBuffer.lookup_transform("wrist_3_link", "wrist_yifan_camera_link", rclpy.time.Time()).transform.translation
@@ -166,6 +165,10 @@ class UR5eWatchdog(Node):
         
         self.current_velocity_command = np.zeros(6)
         self.current_position = np.zeros(3)
+        
+        self.last_command_time = time.perf_counter()
+        
+        self.robot_braked = True
                         
         self.constraint_functions = []  # List to hold registered constraint functions
         self.constraint_register()  # Call the method to register constraints
@@ -211,6 +214,10 @@ class UR5eWatchdog(Node):
         self.current_jacobian = self.get_jacobian_matrix()
         self.current_jacobian_inverse = np.linalg.pinv(self.current_jacobian, rcond=1e-15)
         self.current_position = self.get_current_coordinate()
+        self.lookahead_dt = 1/self.control_rate # seconds, lookahead time for constraints that need to predict future position
+        
+        self.current_past_dt = time.perf_counter() - self.last_command_time
+        self.last_command_time = time.perf_counter()
                   
         self.constrain_and_publish_velocity_command(self.current_velocity_command.copy())
 
@@ -272,7 +279,7 @@ class UR5eWatchdog(Node):
         cartesian_velocity = self.current_jacobian @ commanded_velocity
         z_velocity = cartesian_velocity[2]
         
-        projected_wrist1_height = wrist1_height + z_velocity * 0.005
+        projected_wrist1_height = wrist1_height + z_velocity * self.lookahead_dt
         
         if projected_wrist1_height > min_height + caution_distance:
             return commanded_velocity  # No constraint needed
@@ -304,7 +311,7 @@ class UR5eWatchdog(Node):
         caution_angle = 0.15  # radians
         
         current_joint_positions = self.joint_states_global["pos"]
-        commanded_joint_positions = current_joint_positions + commanded_velocity * (1 / self.control_rate)
+        commanded_joint_positions = current_joint_positions + commanded_velocity * self.lookahead_dt
         
         altered_velocity = np.copy(commanded_velocity)
         
@@ -382,7 +389,7 @@ class UR5eWatchdog(Node):
             allowed_limit_scale = limit_scale_max
         elif sigma_current <= self.sigma_critical_threshold:
             allowed_limit_scale = limit_scale_min
-            dt = 0.02
+            dt = self.lookahead_dt*2
             q_next = self.get_joint_pos() + commanded_velocity * dt
             sigma_next = np.linalg.svd(ur5e_kinematics.get_jacobian(q_next.tolist()), compute_uv=False)[-1]
             if sigma_next <= sigma_current:
@@ -486,15 +493,14 @@ class UR5eWatchdog(Node):
         # Pass intentional full-stop straight through and reset state
         if not np.any(commanded_velocity):
             self.filtered_velocities = np.zeros(6)
-            self.prev_accel_time = None
+            self.robot_braked = True
             return np.zeros(6, dtype=float)
 
-        now = time.perf_counter()
-        if self.prev_accel_time is None or (now - self.prev_accel_time) > 0.05:
+        dt = self.current_past_dt
+        if self.robot_braked or dt > 0.05:
             dt = 1.0 / self.control_rate
         else:
-            dt = max(1e-4, now - self.prev_accel_time)
-        self.prev_accel_time = now
+            dt = max(1e-4, dt)
 
         # 1. Continuous LPF (smooths sub-limit high-frequency ripple)
         if self.vel_lpf_tau > 0.0:
@@ -534,10 +540,15 @@ class UR5eWatchdog(Node):
         vel_msg.data = vels
         self.velocityControllerPub.publish(vel_msg)
         
+        if not np.any(vels):
+            self.robot_braked = True
+        else:
+            self.robot_braked = False
+        
     def stop_movement(self):
         self.filtered_velocities = np.zeros(6)
         self.prev_velocities = np.zeros(6)
-        self.prev_accel_time = None
+        self.robot_braked = True
         vel_msg = Float64MultiArray()
         vel_msg.data = np.zeros(6, dtype=float)
         self.velocityControllerPub.publish(vel_msg)

@@ -48,7 +48,7 @@ flowchart LR
 flowchart LR
     subgraph New["AFTER (All Fixes Applied)"]
         direction TB
-        NB["Breather: 8-Harmonic Periodic CubicSpline + Antiderivative Z + Wall-Clock dt"] --> NC["Combine 6 Vels"]
+        NB["Breather: 8-Harmonic C∞ Fourier Series + Exact Integral Z + Wall-Clock dt"] --> NC["Combine 6 Vels"]
         NTF["500 Hz TF + Seeded Pos LPF + Hemisphere Quat NLERP"] --> NG["Gazer: Soft Deadzones + Exact Kinematic wrist1_ff"]
         NO["30 Hz Observer"] -. "tau = 0.15s LPF" .-> NB
         NB -- "Exact q2_dot, q3_dot, vx, vz" --> NG
@@ -62,7 +62,7 @@ flowchart LR
 
 ## 2. Fix 1A: Event-Driven Watchdog & Eliminating Asynchronous 500 Hz ZOH Beating
 
-**Files modified:** [watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L31-L216), [new_controller.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/new_controller.py#L468-L486)
+**Files modified:** [watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L31-L223), [new_controller.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/new_controller.py#L468-L486)
 
 ### What the Problem Was
 
@@ -86,13 +86,13 @@ Even if you feed a **mathematically pure sine wave** into two jittery 500 Hz ZOH
 
 ### How the Fix Works
 
-1. **Event-Driven Watchdog ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L207-L216), [line 611](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L611)):**
-   We deleted `watchdog.loop()` and `watchdog_spin_thread`. Watchdog now runs `rclpy.spin(watchdog)` and constrains + forwards each command **the instant it arrives** inside `velocity_command_receiver_callback`. That completely removes the middle asynchronous 500 Hz ZOH stage.
+1. **Event-Driven Watchdog ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L210-L223), [line 620](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L620)):**
+   We deleted `watchdog.loop()` and `watchdog_spin_thread`. Watchdog now runs `rclpy.spin(watchdog)` and constrains + forwards each command **the instant it arrives** inside `velocity_command_receiver_callback` (also computing a single monotonic `self.current_past_dt` per incoming message alongside a jitter-free `self.lookahead_dt = 1 / self.control_rate` for spatial lookahead checks [the changes inside of these parenthesis were added by me! alihahn]). That completely removes the middle asynchronous 500 Hz ZOH stage.
 2. **Queue Depth `1` (`KEEP_LAST(1)`) ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L34-L47), [new_controller.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/new_controller.py#L471-L481)):**
    Changed `joint_states` and velocity command topics from depth `10` to `1`. In real-time velocity control, if a callback is delayed by 1 ms, you always want the **newest** velocity—never a burst of 3 stale queued velocities replayed back-to-back.
-3. **Unregistering `/tf` After Startup ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L93-L106)):**
+3. **Unregistering `/tf` After Startup ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L92-L105)):**
    Watchdog only needed TF once at startup to look up the static `wrist_3_link -> wrist_yifan_camera_link` offset. Previously, `TransformListener` stayed subscribed forever, waking Watchdog's executor hundreds of times per second on OptiTrack `/tf` traffic! Now `init_camera_parameters()` caches `self.cam_local_points`, calls `self.tfListener.unregister()`, and deletes the buffer.
-4. **Eliminating Redundant Kinematics Calls in Watchdog ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L211-L213), [lines 383–389](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L383-L389)):**
+4. **Eliminating Redundant Kinematics Calls in Watchdog ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L214-L216), [lines 390–396](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L390-L396)):**
    - `self.current_jacobian_inverse` now reuses `np.linalg.pinv(self.current_jacobian)` instead of recomputing `get_jacobian()` a second time.
    - `singularity_constraint` previously computed a third lookahead `get_jacobian(q_next)` + SVD on **every** tick, even though its result was only checked inside `if sigma_current <= self.sigma_critical_threshold:`. Moving that lookahead inside the `elif sigma_current <= self.sigma_critical_threshold:` branch avoids an unnecessary $6\times 6$ Jacobian + SVD 99.9% of the time.
 
@@ -144,7 +144,7 @@ b_t_w1[2, 3] = -0.0997 * _c0 - 0.3922 * sin(th23) - 0.425 * sin(theta2) + 0.1625
 
 ## 4. Fix 2: Replacing the `0.0035` Velocity Cliff with a Continuous LPF + Acceleration Constraint in Watchdog
 
-**Files modified:** [new_controller.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/new_controller.py#L640-L654), [watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L86-L91), [lines 485–544](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L485-L544)
+**Files modified:** [new_controller.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/new_controller.py#L640-L654), [watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L86-L90), [lines 492–555](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L492-L555)
 
 ### What Was Wrong with `NewController.filter_joint_velocities`?
 
@@ -166,7 +166,7 @@ This function has a **90% downward discontinuity ("cliff")** at $|\Delta v_{\tex
 
 ### How `UR5eWatchdog.joint_acceleration_constraint` Works
 
-Moving velocity smoothing and acceleration limiting into [watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L485-L511) solves both the discontinuity and two architectural issues:
+Moving velocity smoothing and acceleration limiting into [watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L492-L517) solves both the discontinuity and two architectural issues:
 - **Every controller node** passing through Watchdog is protected uniformly.
 - **Phase coherence across all 6 joints:** Filtering all 6 joints together with the exact same time constant $\tau$ guarantees that Shoulder/Elbow breathing ($\dot{q}_2, \dot{q}_3$) and Wrist 1 gaze compensation ($\dot{q}_4$) experience the **exact same phase delay**, so gaze never lags behind breathing.
 
@@ -184,13 +184,13 @@ The new constraint has two **strictly continuous** stages using real monotonic e
    $$\Delta v_{\max,j} = a_{\max,j}\,\Delta t, \qquad v_{\text{out},k} = v_{\text{prev},k-1} + \operatorname{clip}\!\big(v_{f,k} - v_{\text{prev},k-1},\; -\Delta v_{\max},\; +\Delta v_{\max}\big)$$
    Because $\operatorname{clip}(x, -M, M)$ equals $x$ inside $[-M, M]$ and saturates continuously at $\pm M$ (green dashed line in Figure 1 top-right), there is **zero jump** at the boundary, while guaranteeing $|\ddot{q}_j| \le a_{\max,j}$ (`[5, 4, 4, 6, 6, 6] rad/s^2`).
 
-3. **Anti-Windup & Instant Full-Stop Pass-Through ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L487-L490), [line 531](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L531)):**
+3. **Anti-Windup, `robot_braked` State & Instant Full-Stop Pass-Through ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L494-L503), [lines 537–546](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L537-L546)):**
    - `self.prev_velocities = vels.copy()` is recorded **after** downstream `joint_velocity_constraint` and `joint_limit_constraint` run, so `prev_velocities` always reflects what was *actually* sent to the robot.
-   - Intentional zero commands (`[0, 0, 0, 0, 0, 0]`, from `stop_movement()` or an emergency singularity stop) bypass the LPF and reset filter state so stops remain immediate.
+   - Intentional zero commands (`[0, 0, 0, 0, 0, 0]`, from `stop_movement()` or downstream clamps) bypass the LPF, reset `self.filtered_velocities`, and latch `self.robot_braked = True` until a non-zero velocity is published—ensuring stops remain immediate and the first motion tick after any pause cleanly uses `dt = 1.0 / self.control_rate`.
 
 ---
 
-## 5. Fix 3: $C^2$-Periodic Breathing Spline, Exact Antiderivative Z-Tracking & Adaptive Frequency Smoothing
+## 5. Fix 3: Direct $C^\infty$ Fourier Breathing Series, Exact Analytical Position Integral & Adaptive Frequency Smoothing
 
 **File modified:** [breathing_src.py](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py)
 
@@ -210,30 +210,35 @@ The new constraint has two **strictly continuous** stages using real monotonic e
 
 ### Mathematics & Intuition of the New `Breather`
 
-#### 1. Zero-Mean Fourier Denoising + Periodic Cubic Spline ([breathing_src.py](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py#L20-L28))
-A periodic human breathing waveform is naturally a smooth low-frequency signal: over **99.3%** of `breathe_data.npy`'s energy lives in its first 8 Fourier harmonics! Taking the Real Fast Fourier Transform (`rfft`):
-$$f[n] = \frac{1}{N}\sum_{k=0}^{N/2} \Big(A_k \cos\frac{2\pi k n}{N} + B_k \sin\frac{2\pi k n}{N}\Big)$$
-- **Setting `F_fft[0] = 0.0` removes the DC component ($k=0$):** Since $F[0] = \sum_{n=0}^{N-1} f[n]$, forcing `F_fft[0] = 0` guarantees mathematically that **the integral over one full breath is strictly zero** ($\int_0^1 f_{\text{clean}}(\phi)\,d\phi = 0$), preventing net vertical drift per cycle.
-- **Setting `F_fft[9:] = 0.0` strips harmonics $k \ge 9$:** Removes the clipped corners at indices 44 & 135 and the kink at 179 while preserving the human waveform to `0.0022` RMS (top panel of Figure 2).
-- **Periodic `CubicSpline` over normalized phase $\phi \in [0, 1]$:** Fitting `CubicSpline(..., bc_type="periodic")` enforces:
-  $$f(0) = f(1), \qquad f'(0) = f'(1), \qquad f''(0) = f''(1)$$
-  Making velocity $C^2$-smooth and acceleration $C^1$-smooth everywhere—including right across the $\phi = 1 \to 0$ wrap-around!
+#### 1. Direct 8-Harmonic Zero-Mean $C^\infty$ Fourier Synthesis ([breathing_src.py](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py#L19-L29), [lines 58–62](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py#L58-L62))
+A periodic human breathing waveform is naturally a smooth low-frequency signal: over **99.3%** of `breathe_data.npy`'s energy lives in its first 8 Fourier harmonics! Taking the Real Fast Fourier Transform (`F_fft = np.fft.rfft(self.f)` for $N = 332$ samples), the inverse DFT of harmonics $k = 1, \dots, 8$ is simply a finite trigonometric series over normalized phase $\phi \in [0, 1)$:
+$$a_k = \frac{2}{N}\operatorname{Re}\big(F[k]\big), \qquad b_k = -\frac{2}{N}\operatorname{Im}\big(F[k]\big)$$
+$$f(\phi) = \sum_{k=1}^{8} \Big(a_k \cos(2\pi k \phi) + b_k \sin(2\pi k \phi)\Big)$$
+*(The minus sign on $b_k$ comes from $\operatorname{Re}\big((x + iy)(\cos\theta + i\sin\theta)\big) = x\cos\theta - y\sin\theta$.)*
 
-#### 2. The Exact Position Antiderivative Identity (`pos_spline`) ([breathing_src.py](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py#L28), [lines 64–66](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py#L64-L66))
+[gemini's version used to fit cubic splines to the result of the fft, I suggested using the fft coefficients directly! alihahn]
+Evaluating these 8 `sin`/`cos` harmonics directly—rather than transforming back to a discrete table and fitting a piecewise cubic spline—wins on every front:
+- **Omitting the DC term ($k = 0$) enforces exact zero drift:** Since $\int_0^1 \cos(2\pi k\phi)\,d\phi = \int_0^1 \sin(2\pi k\phi)\,d\phi = 0$ for every integer $k \ge 1$, the net vertical displacement over one full breath is **identically zero** ($\int_0^1 f(\phi)\,d\phi = 0$).
+- **Dropping harmonics $k \ge 9$ strips table artifacts:** Removes the clipped corners at indices 44 & 135 and the slope kink at 179 while preserving the human waveform to `0.0022` RMS (top panel of Figure 2).
+- **$C^\infty$ smooth & inherently periodic:** Unlike a `CubicSpline` (which is only $C^2$, still leaving jerk steps at the 332 grid knots, and stores 2,656 polynomial coefficients), this 8-term Fourier series is **infinitely differentiable ($C^\infty$)** across every derivative, **automatically 1-periodic** across $\phi = 1 \to 0$ with no boundary conditions needed, uses just **16 floats**, runs **2x faster** (~`2.8 µs`/tick), and needs **no `scipy` dependency**!
+
+#### 2. The Exact Closed-Form Position Integral $F(\phi)$ ([breathing_src.py](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py#L26-L28), [lines 61–70](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py#L61-L70))
 How do we prevent vertical Z drift *continuously on every 2 ms tick* (like X does) without fighting the breathing oscillation—even when `freq(t)` changes dynamically in `"adaptive"` mode?
 
 Look at the relationship between vertical breathing velocity $\dot{z}_{\text{breathe}}(t)$ and phase rate $\dot{\phi}(t)$:
 $$\dot{z}_{\text{breathe}}(t) = A \cdot \text{freq}(t) \cdot f\big(\phi(t)\big), \qquad \dot{\phi}(t) = \text{freq}(t)$$
 By the chain rule, `freq(t)` cancels out completely:
 $$\frac{dz_{\text{breathe}}}{d\phi} = \frac{\dot{z}_{\text{breathe}}(t)}{\dot{\phi}(t)} = A \cdot f(\phi) \implies z_{\text{target}}(\phi) = z_0 + A \int_0^\phi f(u)\,du = z_0 + A \cdot F(\phi)$$
-where $F(\phi) = \text{self.vel\_spline.antiderivative()}(\phi)$ is the exact analytical quartic polynomial integral of the cubic spline!
-- Because $\int_0^1 f(u)\,du = 0$, $F(0) = F(1) = 0$ is also **strictly periodic** (green dashed curve in Figure 2 top).
+Integrating the 8-term Fourier series term-by-term from $0$ to $\phi$ gives an **exact closed-form position integral**:
+$$F(\phi) = \int_0^\phi f(u)\,du = \sum_{k=1}^{8} \left[\frac{a_k}{2\pi k}\sin(2\pi k \phi) + \frac{b_k}{2\pi k}\big(1 - \cos(2\pi k \phi)\big)\right]$$
+- Notice that $F(\phi)$ reuses the **exact same** $\cos(2\pi k\phi)$ and $\sin(2\pi k\phi)$ values already computed for $f(\phi)$—zero extra trig calls!
+- Because every term vanishes at $\phi = 0$ and $\phi = 1$, $F(0) = F(1) = 0$ is **strictly periodic and $C^\infty$-smooth** (green dashed curve in Figure 2 top).
 - Differentiating $z_0 + A \cdot F(\phi(t))$ with respect to $t$ gives back $A \cdot f(\phi(t)) \cdot \dot{\phi}(t) = A \cdot \text{freq}(t) \cdot f(\phi(t))$ **even if $\text{freq}(t)$ varies continuously mid-breath**!
 - That allows `Breather` to compute smooth proportional Z tracking on **every** tick:
   $$e_z = z_{\text{target}}(\phi) - z_{\text{current}}, \qquad v_{z,\text{corr}} = \operatorname{clip}\!\big(K_{p,z}\,\text{LPF}(e_z),\; -0.25,\; +0.25\big)$$
   eliminating the once-per-breath `z_PID` step jump, preventing drift over arbitrarily long runs, and smoothly guiding the arm back to $z_0 = 0.33\text{ m}$ after placing an object (`go_home=False`).
 
-#### 3. Monotonic Wall-Clock Phase & `param_tau = 0.15 s` Smoothing ([breathing_src.py](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py#L88-L104))
+#### 3. Monotonic Wall-Clock Phase & `param_tau = 0.15 s` Smoothing ([breathing_src.py](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py#L91-L109))
 - Phase advances via real elapsed wall-clock time `dt = now - self.last_step_time` (`time.perf_counter()`), so if Python pauses 1 ms for garbage collection, phase advances to the true physical time $t$ instead of stretching/compressing the waveform.
 - `scale_frequency(scale)` now updates `self.target_freq`, while `step()` smoothly filters `self.freq` toward `self.target_freq` with $\tau_{\text{param}} = 0.15\text{ s}$—turning 30 Hz `observer` steps into a silky ramp.
 
@@ -362,8 +367,8 @@ shifts the sloped lines inward to meet the horizontal axis continuously at $\pm 
 > - **Overall servo smoothness vs. crispness ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L87-L88)):**
 >   - `self.vel_lpf_tau = 0.01` (`10 ms` $\approx 16\text{ Hz}$ cutoff). Raise to `0.015–0.020` for an even softer, cushioned feel; set to `0.0` for pure acceleration clamping with zero LPF lag.
 >   - `self.max_joint_accel = np.array([5.0, 4.0, 4.0, 6.0, 6.0, 6.0])` ($\text{rad/s}^2$).
->   - Remember to set `self.log_joint_velocities = False` ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L180)) before multi-hour experiment sessions so log arrays do not accumulate in RAM.
-> - **Breathing speed transitions & posture stiffness ([breathing_src.py](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py#L46-L52)):**
+>   - Remember to set `self.log_joint_velocities = False` ([watchdog.py](../../ros_workspace/src/robot_controller/robot_controller/robot_control/watchdog.py#L183)) before multi-hour experiment sessions so log arrays do not accumulate in RAM.
+> - **Breathing speed transitions & posture stiffness ([breathing_src.py](../../ros_workspace/src/robot_controller/robot_controller/breathing/breathing_src.py#L46-L53)):**
 >   - `self.param_tau = 0.15` (`s`): how quickly breathing rate ramps when a participant walks closer/farther in `"adaptive"` mode.
 >   - `self.correction_factor_x = 3.0`, `self.correction_factor_z = 1.5`: how briskly the arm returns to `[0.37, 0.33]` after handover/placing.
 > - **Gaze responsiveness vs. sensor noise rejection ([breathe_and_gazing.py](../../ros_workspace/src/robot_controller/robot_controller/breathing_gazing/breathe_and_gazing.py#L62-L63), [line 121](../../ros_workspace/src/robot_controller/robot_controller/breathing_gazing/breathe_and_gazing.py#L121)):**

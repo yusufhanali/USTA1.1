@@ -1,6 +1,5 @@
 import time
 import numpy as np
-from scipy.interpolate import CubicSpline
 
 import ur5e_kinematic.ur5e_kinematics as ur5e_kinematics
 import utilities.control_and_filters as control_and_filters
@@ -17,15 +16,16 @@ class Breather:
         assert "f" in breathe_dict.keys(), "f function for breathing velocity profile does not exist in breathe dictionary."
         self.f = np.asarray(breathe_dict["f"], dtype=float)
 
-        # Build zero-mean C^2 periodic velocity spline and its exact position antiderivative over phase in [0, 1]
+        # Precompute 8-harmonic zero-mean Fourier coefficients for C^inf velocity and exact position integral
+        n_pts = len(self.f)
+        n_harmonics = min(8, (n_pts - 1) // 2)
         F_fft = np.fft.rfft(self.f)
-        F_fft[0] = 0.0   # exact zero net drift per breath cycle
-        F_fft[9:] = 0.0  # strip >8th harmonic table discretization kinks / clipped corners
-        f_clean = np.fft.irfft(F_fft, n=len(self.f))
-        f_periodic = np.append(f_clean, f_clean[0])
-        phase_grid = np.linspace(0.0, 1.0, len(f_periodic))
-        self.vel_spline = CubicSpline(phase_grid, f_periodic, bc_type="periodic")
-        self.pos_spline = self.vel_spline.antiderivative()
+        self.k_2pi = 2.0 * np.pi * np.arange(1, n_harmonics + 1, dtype=float)
+        self.a_k = (2.0 / n_pts) * np.real(F_fft[1 : n_harmonics + 1])
+        self.b_k = -(2.0 / n_pts) * np.imag(F_fft[1 : n_harmonics + 1])
+        self.pos_sin_k = self.a_k / self.k_2pi
+        self.pos_cos_k = -self.b_k / self.k_2pi
+        self.pos_offset = float(np.sum(self.b_k / self.k_2pi))
 
         if "freq" in breathe_dict:
             self.freq = float(breathe_dict["freq"])
@@ -55,13 +55,17 @@ class Breather:
         self.reset()
 
     def step_breathe(self, joint_positions, forward_movement=0.0):
-        velocity_magnitude = float(self.vel_spline(self.phase))
+        angles = self.k_2pi * self.phase
+        c, s = np.cos(angles), np.sin(angles)
+        velocity_magnitude = float(np.dot(self.a_k, c) + np.dot(self.b_k, s))
+        pos_integral = float(self.pos_offset + np.dot(self.pos_sin_k, s) + np.dot(self.pos_cos_k, c))
+
         current_xz = ur5e_kinematics.shoulder_to_base_translation_x_z(joint_positions)
 
         difference_x = (self.initial_wrist_position[0] + forward_movement) - current_xz[0]
         difference_x = self.difference_x_filter.filter(difference_x)
 
-        z_target = self.initial_wrist_position[1] + self.amplitude * float(self.pos_spline(self.phase))
+        z_target = self.initial_wrist_position[1] + self.amplitude * pos_integral
         difference_z = self.difference_z_filter.filter(z_target - current_xz[1])
         self.correction_z = float(np.clip(difference_z * self.correction_factor_z, -0.25, 0.25))
 
