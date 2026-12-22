@@ -13,6 +13,7 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64MultiArray
 from visualization_msgs.msg import Marker, MarkerArray
 from geometry_msgs.msg import Point
+from mocap4r2_msgs.msg import RigidBodies, Markers, RigidBody, Marker as MocapMarker
 
 import numpy as np
 from scipy.spatial.transform import Rotation as R
@@ -515,6 +516,16 @@ class NewController(Node):
                 else:
                     rclpy.spin_once(self)
 
+    def init_mocap(self):
+        self.helmet_pose = None
+        self.gauntlet_pose = None
+        self.mocap_markers = None
+        
+        self.rigid_body_sub = self.create_subscription(RigidBodies, '/mocap/rigid_bodies', self.mocap_rigid_body_callback, 1)
+        self.marker_sub = self.create_subscription(Markers, '/mocap/markers', self.mocap_marker_callback, 1)
+        
+        self.get_logger().info('Waiting for mocap data...')
+
     def init_gripper(self):
         # Initialize gripper
         self.robot_ip = "192.168.1.102"
@@ -540,21 +551,29 @@ class NewController(Node):
         self.eef = "wrist_3_link"
         self.world = "world"        
         
-        self.num_of_total_joints = ur5e_kinematics.NUM_OF_JOINTS
-        
-        self.init_joint_states()        
-        self.init_velocity_controller()        
-        self.init_gripper()
-        self.init_tf()
-        
-        self.init_log_buffers()
-        
         self.base_to_world_homogeneous = np.array([
             [-0.6919179, 0.7218714, -0.0123010, 1.7356259],
             [-0.7218720, -0.6920071, -0.0052030, 0.1143832],
             [-0.0122683, 0.0052797, 0.9999108, 0.7605711],
             [ 0.0000000, 0.0000000, 0.0000000, 1.0000000]
         ])
+        
+        self.map_y_up_to_world_homogeneous = np.array([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0]
+        ])
+        
+        self.num_of_total_joints = ur5e_kinematics.NUM_OF_JOINTS
+        
+        self.init_joint_states()        
+        self.init_velocity_controller()        
+        self.init_gripper()
+        #self.init_tf()
+        self.init_mocap()
+        
+        self.init_log_buffers()
    
         self.base_to_world_3x3 = self.base_to_world_homogeneous[:3, :3]
         self.base_position_in_world = self.base_to_world_homogeneous[:3, 3]
@@ -653,6 +672,7 @@ class NewController(Node):
         vel_msg = Float64MultiArray()
         vel_msg.data = vels
         self.velocityControllerPub.publish(vel_msg)
+
         
     def joint_state_callback(self, msg):
         # Why does UR5e always send joint states in an order other than 012345? It was 210345 in ROS1 and now this.
@@ -677,7 +697,32 @@ class NewController(Node):
                                             msg.effort[2],
                                             msg.effort[3],
                                             msg.effort[4]])         
-    
+
+    def mocap_rigid_body_callback(self, msg):        
+        for rigid_body in msg.rigidbodies:
+            if rigid_body.streaming_id == 2:
+                rigid_body_matrix = linalg_utils.quaternion_to_homogeneous_matrix(np.array([rigid_body.pose.orientation.x, rigid_body.pose.orientation.y, rigid_body.pose.orientation.z, rigid_body.pose.orientation.w]), np.array([rigid_body.pose.position.x, rigid_body.pose.position.y, rigid_body.pose.position.z]))
+                transformed_matrix = self.map_y_up_to_world_homogeneous @ rigid_body_matrix
+                transformed_orientation = linalg_utils.rotation_matrix_to_quaternion(transformed_matrix[:3, :3])
+                transformed_position = transformed_matrix[:3, 3]
+
+                self.helmet_pose = np.array([transformed_position[0], transformed_position[1], transformed_position[2], transformed_orientation[0], transformed_orientation[1], transformed_orientation[2], transformed_orientation[3]])
+            
+            elif rigid_body.streaming_id == 9:
+                rigid_body_matrix = linalg_utils.quaternion_to_homogeneous_matrix(np.array([rigid_body.pose.orientation.x, rigid_body.pose.orientation.y, rigid_body.pose.orientation.z, rigid_body.pose.orientation.w]), np.array([rigid_body.pose.position.x, rigid_body.pose.position.y, rigid_body.pose.position.z]))
+                transformed_matrix = self.map_y_up_to_world_homogeneous @ rigid_body_matrix
+                transformed_orientation = linalg_utils.rotation_matrix_to_quaternion(transformed_matrix[:3, :3])
+                transformed_position = transformed_matrix[:3, 3]
+                
+                self.gauntlet_pose = np.array([transformed_position[0], transformed_position[1], transformed_position[2], transformed_orientation[0], transformed_orientation[1], transformed_orientation[2], transformed_orientation[3]])
+
+    def mocap_marker_callback(self, msg):        
+        new_markers = {}
+        for marker in msg.markers:
+            transformed_position = self.map_y_up_to_world_homogeneous @ np.array([marker.translation.x, marker.translation.y, marker.translation.z, 1.0])
+            new_markers[marker.marker_index] = transformed_position[:3]  # Store only the x, y, z coordinates
+
+        self.mocap_markers = new_markers
         
     def open_gripper(self, speed=255, force=255, wait_time=0.0):
         if wait_time > 0.0:

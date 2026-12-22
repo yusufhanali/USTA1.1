@@ -33,10 +33,20 @@ class ExperimentController(BreatheAndGazeController):
         self.hand_position_smoother = cf.VectorLinearFilter(alpha=0.1, dimension=3)
         
         if self.use_helmet:
-            while not self.tfBuffer.can_transform(self.world, self.hand_frame, rclpy.time.Time()):
-                self.init_tf()
-                self.get_logger().warn(f"Waiting for TF transform from {self.world} to {self.hand_frame}...")
-                time.sleep(1.0)
+            while self.helmet_pose is None:
+                self.get_logger().warn(f"Waiting for helmet pose to be available...")
+                rclpy.spin_once(self, timeout_sec=1.0)
+        
+        if self.using_mocap_directly:
+            while self.gauntlet_pose is None:
+                self.get_logger().warn(f"Waiting for gauntlet pose to be available...")
+                rclpy.spin_once(self, timeout_sec=1.0)
+            while self.helmet_pose is None:
+                self.get_logger().warn(f"Waiting for helmet pose to be available...")
+                rclpy.spin_once(self, timeout_sec=1.0)
+            while self.mocap_markers is None:
+                self.get_logger().warn(f"Waiting for mocap markers to be available...")
+                rclpy.spin_once(self, timeout_sec=1.0)
         
         self.hand_position_smoother.set_value(self.get_hand_position_in_world()/self.hand_position_smoother.alpha)
         
@@ -54,6 +64,7 @@ class ExperimentController(BreatheAndGazeController):
         self.experiment_signals_topic = EXPERIMENT_SIGNALS_TOPIC
         self.experiment_signals_publisher = self.create_publisher(String, self.experiment_signals_topic, 10)        
         
+        self.using_mocap_directly = True
         self.init_interaction_stuff()
         
         self.base_avoidance_scaler = cf.LinearScaler(min_input=0.2, max_input=0.4, min_output=3.0, max_output=1)
@@ -189,10 +200,8 @@ class ExperimentController(BreatheAndGazeController):
         return position_in_base, frame_orientation_in_base
     
     def get_hand_position_in_world(self):
-        hand_transform = self.tfBuffer.lookup_transform(self.world, self.hand_frame, rclpy.time.Time())
-        hand_position_in_world = np.array([hand_transform.transform.translation.x,
-                                           hand_transform.transform.translation.y,
-                                           hand_transform.transform.translation.z])
+        hand_transform = self.gauntlet_pose
+        hand_position_in_world = np.array([hand_transform[0], hand_transform[1], hand_transform[2]])
         #hand_position_in_world += np.array([0.0, 0.025, 0.0])  # Empirical correction for Optitrack discrepancies 
         hand_position_in_world = self.correct_optitrack_position(hand_position_in_world)
         #hand_position_in_world = self.hand_position_smoother.filter(hand_position_in_world)
@@ -367,29 +376,23 @@ class ExperimentController(BreatheAndGazeController):
         Returns:
             marker_position (np.array): The position of the object to pick up in world frame, or None if no suitable object is found.
         """
-        frame_name_prefix = "marker_"
-        
+                
         try:
-            all_frames = self.tfBuffer._getFrameStrings()
-            marker_frames = [frame for frame in all_frames if frame.startswith(frame_name_prefix)]
+            marker_frames = self.mocap_markers
             
-            for marker_frame in marker_frames:
-                if self.tfBuffer.can_transform(self.world, marker_frame, rclpy.time.Time()):
-                    marker_pose = self.tfBuffer.lookup_transform(self.world, marker_frame, rclpy.time.Time())
-                    marker_position = np.array([marker_pose.transform.translation.x,
-                                                marker_pose.transform.translation.y,
-                                                marker_pose.transform.translation.z])
-                    
-                    marker_position = self.correct_optitrack_position(marker_position)
-                    
-                    hand_position = None
-                    if self.tfBuffer.can_transform(self.world, self.hand_frame, rclpy.time.Time()):
-                        hand_position = self.get_hand_position_in_world()
-                    
-                    if self.is_object_holdable(marker_position, hand_position):
-                        self.get_logger().info(f"Found object to pick up: {marker_frame} at position {marker_position}")
-                        #self.publish_ball(marker_position, frame=self.world, marker_id=99, color=(1.0, 0.0, 0.0, 1.0))
-                        return marker_position
+            if marker_frames is None or self.gauntlet_pose is None:
+                self.get_logger().warn("No marker frames found from mocap.")
+                return None
+            
+            for i, marker_position in marker_frames.items():
+                marker_position = self.correct_optitrack_position(marker_position)
+                
+                hand_position = self.get_hand_position_in_world()
+                
+                if self.is_object_holdable(marker_position, hand_position):
+                    self.get_logger().info(f"Found object to pick up: marker_{i} at position {marker_position}")
+                    #self.publish_ball(marker_position, frame=self.world, marker_id=99, color=(1.0, 0.0, 0.0, 1.0))
+                    return marker_position
                         
         except Exception as e:
             self.get_logger().error(f"Error while fetching frames: {e}")
@@ -757,8 +760,9 @@ class ExperimentController(BreatheAndGazeController):
             plt.xlabel('Time Steps')
             plt.ylabel('Effort Value')
             plt.legend()
+
         
-class apf_generator:
+class apf_generator_from_tf:
     def __init__(self, apf_source_name: str = "", apf_constant: float = 0.01, threshold_distance: float = 0.50, max_force: float = 0.1):
         self.apf_source_name = apf_source_name
         self.apf_constant = apf_constant
@@ -799,9 +803,49 @@ class apf_generator:
             return self.generate_apf_force(apf_source_position_in_base, apf_target_position_in_base)
         else:
             return np.zeros(3)
-                
+ 
+class apf_generator_gauntlet:
+    def __init__(self, apf_constant: float = 0.01, threshold_distance: float = 0.50, max_force: float = 0.1):
+        self.apf_constant = apf_constant
+        self.threshold_distance = threshold_distance
+        self.max_force = max_force
+
+        self.apf_source_position_filter = cf.LinearFilter(alpha = 0.5)
+        self.apf_target_position_filter = cf.LinearFilter(alpha = 0.5)
+        
+    def generate_apf_force(self, apf_source_position_in_base, apf_target_position_in_base): 
+        apf_force = np.zeros(3)
+               
+        if apf_source_position_in_base is not None and apf_target_position_in_base is not None:
+            apf_source_position_in_base = self.apf_source_position_filter.filter(apf_source_position_in_base)
+            apf_target_position_in_base = self.apf_target_position_filter.filter(apf_target_position_in_base)
+            
+            distance = np.linalg.norm(apf_source_position_in_base - apf_target_position_in_base)
+            
+            if distance < self.threshold_distance:    
+                apf_force_magnitude = self.apf_constant / (distance * distance)  # F = Z / r^2
+                apf_force_magnitude = min(apf_force_magnitude, self.max_force)  # Limit the force magnitude
+                apf_force_direction = (apf_target_position_in_base - apf_source_position_in_base) / distance  # unit vector
+                apf_force = apf_force_magnitude * apf_force_direction  # F vector
+
+        return apf_force
+    
+    def get_apf_force_from_controller(self, controller: ExperimentController):
+        apf_source_pose = controller.gauntlet_pose
+        if apf_source_pose is None:
+            return np.zeros(3)
+        apf_source_position = np.array([apf_source_pose[0],
+                                        apf_source_pose[1],
+                                        apf_source_pose[2],
+                                        1.0]).T
+        apf_source_position_in_base = (controller.world_to_base_homogeneous @ apf_source_position)[:3]
+        
+        apf_target_position_in_base = controller.get_current_coordinate()
+        
+        return self.generate_apf_force(apf_source_position_in_base, apf_target_position_in_base)
+ 
 def observer(experiment_controller: ExperimentController = None, frequency: int = 30):    
-    human_apf_generator = apf_generator(apf_source_name = "rigid_body_1", apf_constant = 0.005, threshold_distance = 0.40, max_force = 1.5)
+    human_apf_generator = apf_generator_gauntlet(apf_constant = 0.005, threshold_distance = 0.40, max_force = 1.5)
     def apply_joint_apf_velocity_command():
         apf_force = human_apf_generator.get_apf_force_from_controller(experiment_controller) 
                 
@@ -814,14 +858,19 @@ def observer(experiment_controller: ExperimentController = None, frequency: int 
     speed_scale_smoother = cf.LinearFilter(alpha=0.5)
     def speed_setter():
         try:
-            human_position_in_base = experiment_controller.tfBuffer.lookup_transform(experiment_controller.base, experiment_controller.gaze_target_name, rclpy.time.Time())
-            human_position_in_base = np.array([human_position_in_base.transform.translation.x,
-                                            human_position_in_base.transform.translation.y])
+            human_position_in_world = experiment_controller.helmet_pose
+            human_position_in_base = (experiment_controller.world_to_base_homogeneous @ np.array([human_position_in_world[0],
+                                                                                             human_position_in_world[1],
+                                                                                             human_position_in_world[2],
+                                                                                             1.0]).T)[:3]
+            human_position_in_base = np.array([human_position_in_base[0],
+                                            human_position_in_base[1]])
             distance_to_human = np.linalg.norm(human_position_in_base)
             
             speed_scale = human_distance_speed_scaler.scale(distance_to_human)
             speed_scale = speed_scale_smoother.filter(speed_scale)
             experiment_controller.scale_speeds(speed_scale)
+            print(f"Distance to human: {distance_to_human:.2f}, Speed scale: {speed_scale:.2f}", end="\r")
         except:
             pass
     
@@ -1175,7 +1224,7 @@ def breathing_gazing_demo_machine(ec: ExperimentController = None):
         ec.publish_velocity_command(joint_velocities)
         ec.ros_rate.sleep() 
         
-        
+             
 def main(args=None):
     try:
         rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)    

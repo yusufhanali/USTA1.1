@@ -358,15 +358,14 @@ class BreatheAndGazeController(NewController):
         if gaze_target_name is None:
             gaze_target_name = self.gaze_target_name
             
-        try:
-            target_in_world = self.tfBuffer.lookup_transform(self.world, gaze_target_name, rclpy.time.Time())
-        except:
+        target_in_world = self.helmet_pose
+        if target_in_world is None:
             return np.zeros(self.num_of_gazing_joints)
 
         target_position_raw = [
-            target_in_world.transform.translation.x,
-            target_in_world.transform.translation.y,
-            target_in_world.transform.translation.z,
+            target_in_world[0],
+            target_in_world[1],
+            target_in_world[2],
         ]
         if not self.target_filter_initialized:
             self.target_position_smoother.set_value(target_position_raw)
@@ -377,10 +376,10 @@ class BreatheAndGazeController(NewController):
             self.filtered_target_positions.append(target_position)
 
         q_raw = np.array([
-            target_in_world.transform.rotation.x,
-            target_in_world.transform.rotation.y,
-            target_in_world.transform.rotation.z,
-            target_in_world.transform.rotation.w,
+            target_in_world[3],
+            target_in_world[4],
+            target_in_world[5],
+            target_in_world[6],
         ], dtype=float)
         q_norm = np.linalg.norm(q_raw)
         q_raw = q_raw / q_norm if q_norm > 1e-8 else np.array([0.0, 0.0, 0.0, 1.0])
