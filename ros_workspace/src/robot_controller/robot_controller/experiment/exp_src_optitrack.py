@@ -1,26 +1,29 @@
 #do it proper
+from datetime import datetime
 import threading
 import time
 import traceback
 import os
 import numpy as np
+import cv2
 
 import rclpy
 from rclpy.signals import SignalHandlerOptions
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 
 from scipy.spatial.transform import Rotation as R
 import collections
 import matplotlib.pyplot as plt
 
-from geometry_msgs.msg import PointStamped
 from std_msgs.msg import Bool, Float32MultiArray, String
-from visualization_msgs.msg import MarkerArray
+from sensor_msgs.msg import Image, CameraInfo
 
 from .exp_config import *
 from robot_control.new_controller import spin_thread, CubicSplineController
 from breathing_gazing.breathe_and_gazing import BreatheAndGazeController
 import utilities.linear_algebra as la
 import utilities.control_and_filters as cf
+import ur5e_kinematic.ur5e_kinematics as ur5e_kinematics
 
 
 class ExperimentController(BreatheAndGazeController):
@@ -56,13 +59,77 @@ class ExperimentController(BreatheAndGazeController):
         self.object_taken_from_hand = False
         
         self.human_holding_object = False
+        self.humanheld_object_color = None
         self.humanheld_object_position = None
-    
+            
+    def init_camera_node(self):
+        self._cam_node = rclpy.create_node("wrist_cam_grabber")
+        cam_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+        self._cam_sub = self._cam_node.create_subscription(
+            Image, "/yifan/wrist/color/image_raw", lambda _: None, cam_qos
+        )
+        self._cam_info_sub = self._cam_node.create_subscription(
+            CameraInfo, "/yifan/wrist/color/camera_info", lambda _: None, cam_qos
+        )
+        self._wrist_cam_intrinsics = None  # (fx, fy, cx, cy, width, height)
+
+        # wrist_3_link -> wrist_yifan_camera_link (from transformations.json)
+        T_w3_from_cam = np.eye(4)
+        T_w3_from_cam[:3, :3] = R.from_quat(
+            [0.4981536, 0.49781276, 0.50547622, -0.49851704]
+        ).as_matrix()
+        T_w3_from_cam[:3, 3] = [0.0197, 0.0776, 0.0257]
+
+        # D435i camera_link -> camera_color_optical_frame (+14.8 mm RGB offset along +Y_cam)
+        T_cam_from_opt = np.array([
+            [ 0.0,  0.0, 1.0, 0.0   ],
+            [-1.0,  0.0, 0.0, 0.0148],
+            [ 0.0, -1.0, 0.0, 0.0   ],
+            [ 0.0,  0.0, 0.0, 1.0   ],
+        ])
+        self._w3_to_color_opt = np.linalg.inv(T_w3_from_cam @ T_cam_from_opt)
+        self._try_load_wrist_cam_intrinsics()
+        
+        self._pose_history = collections.deque(maxlen=150)  # 300 ms history at 500 Hz
+
+    def _try_load_wrist_cam_intrinsics(self):
+        if self._wrist_cam_intrinsics is not None or self._cam_info_sub is None:
+            return
+        msg = None
+        with self._cam_info_sub.handle:
+            while True:
+                info = self._cam_info_sub.handle.take_message(
+                    self._cam_info_sub.msg_type, self._cam_info_sub.raw
+                )
+                if info is None:
+                    break
+                msg = info[0]
+        if msg is not None and msg.k[0] > 0:
+            self._wrist_cam_intrinsics = (
+                float(msg.k[0]),
+                float(msg.k[4]),
+                float(msg.k[2]),
+                float(msg.k[5]),
+                int(msg.width),
+                int(msg.height),
+            )
+            self.get_logger().info(
+                f"Loaded wrist camera intrinsics: fx={msg.k[0]:.1f}, fy={msg.k[4]:.1f}, "
+                f"cx={msg.k[2]:.1f}, cy={msg.k[5]:.1f} ({msg.width}x{msg.height})"
+            )
+            self._cam_node.destroy_subscription(self._cam_info_sub)
+            self._cam_info_sub = None
+            
     def __init__(self, name = "experiment_controller", use_helmet=True, use_fake_target=False, use_face_detection=False, do_breathing=True, do_gazing=True):
         super().__init__(name, use_helmet=use_helmet, use_fake_target=use_fake_target, use_face_detection=use_face_detection, do_breathing=do_breathing, do_gazing=do_gazing)
         
         self.state = 0
-        self.prev_state = 0
+        self.prev_tick_state = 0
+        self.prev_active_state = 0
         
         self.camera_towards_board_quat = np.array(la.rotation_matrix_to_quaternion((la.rot_x_homogeneous_matrix(np.pi) @ la.rot_z_homogeneous_matrix(-np.pi/4))[:3, :3]))
         
@@ -71,6 +138,7 @@ class ExperimentController(BreatheAndGazeController):
         
         self.using_mocap_directly = True
         self.init_interaction_stuff()
+        self.init_camera_node()
         
         self.base_avoidance_scaler = cf.LinearScaler(min_input=0.2, max_input=0.4, min_output=3.0, max_output=1)
                 
@@ -82,6 +150,253 @@ class ExperimentController(BreatheAndGazeController):
         self.handover_take_maf_effort_buffer = []
         self.handover_take_current_effort_buffer = []
         self.log_handover_take_effort = False
+        
+        self.color_detector_gaze_error_buffer = []
+        self.log_color_detector_gaze_error = False
+    
+#camera and color detection helpers
+    def save_rgb_image(
+        self,
+        rgb_image,
+        save_dir="/home/kovan/USTA1.1/data/recordings/color_crops",
+        filename=None,
+    ):
+        """
+        Saves an RGB uint8 numpy image to disk as a PNG and returns the saved file path.
+        """
+        if rgb_image is None:
+            self.get_logger().warn("save_rgb_image received None; nothing saved.")
+            return None
+
+        os.makedirs(save_dir, exist_ok=True)
+        if filename is None:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            filename = f"wrist_crop_{stamp}.png"
+        elif not filename.lower().endswith((".png", ".jpg", ".jpeg")):
+            filename = f"{filename}.png"
+
+        filepath = os.path.join(save_dir, filename)
+        # cv2.imwrite expects BGR channel order:
+        cv2.imwrite(filepath, rgb_image[:, :, ::-1])
+        self.get_logger().info(f"Saved wrist RGB image to: {filepath}")
+        return filepath
+    
+    def record_pose_history(self):
+        obj_pos = self.humanheld_object_position
+        self._pose_history.append((
+            time.perf_counter(),
+            self.joint_states_global["pos"].copy(),
+            None if obj_pos is None else obj_pos.copy(),
+        ))
+
+    def _lookup_pose_at(self, target_perf_time):
+        if not self._pose_history:
+            return self.joint_states_global["pos"], self.humanheld_object_position
+        best_entry = min(self._pose_history, key=lambda item: abs(item[0] - target_perf_time))
+        q_hist, obj_hist = best_entry[1], best_entry[2]
+        if obj_hist is None:
+            obj_hist = self.humanheld_object_position
+        return q_hist, obj_hist
+
+    def get_camera_angular_speed(self):
+        """True Cartesian angular speed (rad/s) of the wrist camera (cancels breathing counter-rotation)."""
+        omega_base = self.get_jacobian_matrix()[3:6, :] @ self.joint_states_global["vels"]
+        return float(np.linalg.norm(omega_base))
+
+    def project_world_to_wrist_pixel(
+        self,
+        position=None,
+        joint_pos=None,
+        z_offset=-0.025,
+        patch_size_m=(0.035, 0.045),
+        min_px=24,
+        max_px=260,
+        padding_px=50,
+        margin_px=10,
+    ):
+        """
+        Projects a 3D world coordinate into the wrist RGB image using `joint_pos` (or live joints).
+        Returns ((u, v), (crop_h, crop_w)) if inside the frame, or None if behind/out-of-frame.
+        """
+        if position is None:
+            position = self.humanheld_object_position
+        if position is None:
+            return None
+        if joint_pos is None:
+            joint_pos = self.joint_states_global["pos"]
+
+        self._try_load_wrist_cam_intrinsics()
+        fx, fy, cx, cy, img_w, img_h = (
+            self._wrist_cam_intrinsics or (920.0, 920.0, 640.0, 360.0, 1280, 720)
+        )
+
+        p_world_h = np.array([position[0], position[1], position[2] + z_offset, 1.0])
+        p_base_h = self.world_to_base_homogeneous @ p_world_h
+        base_to_w3 = ur5e_kinematics.get_inverse_ee_transformation(joint_pos)
+        p_opt = (self._w3_to_color_opt @ (base_to_w3 @ p_base_h))[:3]
+
+        z_opt = float(p_opt[2])
+        if z_opt <= 0.12:
+            return None
+
+        u = int(round(fx * (p_opt[0] / z_opt) + cx))
+        v = int(round(fy * (p_opt[1] / z_opt) + cy))
+
+        if isinstance(patch_size_m, (tuple, list, np.ndarray)):
+            crop_h = int(np.clip(round(fy * patch_size_m[0] / z_opt) + padding_px, min_px, min(max_px, img_h)))
+            crop_w = int(np.clip(round(fx * patch_size_m[1] / z_opt) + padding_px, min_px, min(max_px, img_w)))
+        else:
+            crop_h = int(np.clip(round(fy * patch_size_m / z_opt) + padding_px, min_px, min(max_px, img_h)))
+            crop_w = int(np.clip(round(fx * patch_size_m / z_opt) + padding_px, min_px, min(max_px, img_w)))
+
+        half_w = crop_w // 2 + margin_px
+        half_h = crop_h // 2 + margin_px
+        if not ((half_w <= u < img_w - half_w) and (half_h <= v < img_h - half_h)):
+            return None
+
+        return (u, v), (crop_h, crop_w)
+
+    def grab_wrist_projected_crop(self, padding_px=50, debug_draw_box=False):
+        """
+        Pulls the newest wrist camera frame, looks up (joint_pos, object_pos) at that frame's
+        exact exposure timestamp, and crops around the projected (u, v).
+        Returns (img, (u, v)) or (None, None) if no new frame or object wasn't in FOV at exposure.
+        """
+        latest_msg = None
+        with self._cam_sub.handle:
+            while True:
+                info = self._cam_sub.handle.take_message(self._cam_sub.msg_type, self._cam_sub.raw)
+                if info is None:
+                    break
+                latest_msg = info[0]
+
+        if latest_msg is None:
+            return None, None
+
+        now_epoch = time.time()
+        now_perf = time.perf_counter()
+        msg_epoch = latest_msg.header.stamp.sec + latest_msg.header.stamp.nanosec * 1e-9
+        age = now_epoch - msg_epoch
+        if not (0.002 <= age <= 0.250):
+            age = 0.055  # fallback if camera stamp uses device hardware clock
+
+        q_hist, obj_hist = self._lookup_pose_at(now_perf - age)
+        proj = self.project_world_to_wrist_pixel(
+            position=obj_hist,
+            joint_pos=q_hist,
+            padding_px=padding_px,
+        )
+        if proj is None:
+            return None, None
+
+        (cx_px, cy_px), (crop_h, crop_w) = proj
+        h, w = latest_msg.height, latest_msg.width
+        img = np.frombuffer(latest_msg.data, dtype=np.uint8).reshape(h, w, 3)
+
+        crop_h = min(h, max(1, crop_h))
+        crop_w = min(w, max(1, crop_w))
+        y0 = int(np.clip(cy_px - crop_h // 2, 0, h - crop_h))
+        x0 = int(np.clip(cx_px - crop_w // 2, 0, w - crop_w))
+
+        if debug_draw_box:
+            rgb_full = img[:, :, ::-1].copy() if latest_msg.encoding == "bgr8" else img.copy()
+            cv2.rectangle(rgb_full, (x0, y0), (x0 + crop_w, y0 + crop_h), (0, 255, 255), 2)
+            cv2.drawMarker(rgb_full, (cx_px, cy_px), (255, 0, 255), cv2.MARKER_CROSS, 12, 2)
+            return rgb_full, (cx_px, cy_px)
+
+        crop = img[y0 : y0 + crop_h, x0 : x0 + crop_w]
+        rgb_crop = crop[:, :, ::-1].copy() if latest_msg.encoding == "bgr8" else crop.copy()
+        return rgb_crop, (cx_px, cy_px)
+
+    def classify_object_color(self, crops, reject_curtain=True):
+        """
+        Classifies object color across RGB crops using a 2D center-weighted Gaussian in HSV space,
+        masking out unsaturated white/grey background, mocap curtain, and skin tones.
+        Adjust `color_hsv_ranges` to match your exact cylinder set (OpenCV H: 0..179, S/V: 0..255).
+        """
+        if not crops:
+            return None
+
+        color_hsv_ranges = {
+            "red":    [((0, 75, 40), (5, 255, 255)), ((6, 135, 40), (10, 255, 255)), ((168, 70, 40), (179, 255, 255))],
+            "yellow": [((18, 65, 90), (38, 255, 255))],
+            "blue":   [((98, 65, 35), (135, 255, 255))],
+        }
+        scores = {name: 0.0 for name in color_hsv_ranges}
+
+        for rgb in crops:
+            h, w = rgb.shape[:2]
+            hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+
+            yy, xx = np.ogrid[:h, :w]
+            cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+            sy, sx = max(1.0, 0.28 * h), max(1.0, 0.28 * w)
+            weights = np.exp(-0.5 * (((yy - cy) / sy) ** 2 + ((xx - cx) / sx) ** 2))
+
+            # Reject low-saturation white wall/board/marker and dark shadows
+            valid = (hsv[:, :, 1] >= 60) & (hsv[:, :, 2] >= 35)
+            # Reject teal-green mocap curtain (RGB ~ [0, 141, 98] -> H ~ 81, S ~ 255)
+            if reject_curtain:
+                valid &= ~((hsv[:, :, 0] >= 73) & (hsv[:, :, 0] <= 95) & (hsv[:, :, 1] >= 150))
+
+            weights = weights * valid
+
+            for name, ranges in color_hsv_ranges.items():
+                mask = np.zeros((h, w), dtype=bool)
+                for lo, hi in ranges:
+                    mask |= (
+                        (hsv[:, :, 0] >= lo[0]) & (hsv[:, :, 0] <= hi[0]) &
+                        (hsv[:, :, 1] >= lo[1]) & (hsv[:, :, 1] <= hi[1]) &
+                        (hsv[:, :, 2] >= lo[2]) & (hsv[:, :, 2] <= hi[2])
+                    )
+                scores[name] += float(weights[mask].sum())
+
+        best_color, best_score = max(scores.items(), key=lambda kv: kv[1])
+        return best_color if best_score > 1.0 else "unknown"
+
+    def grab_wrist_rgb_latest(self, crop_size=240, center_uv=None, debug_draw_box=False):
+        """
+        Pulls the newest wrist camera frame and returns an RGB crop centered at `center_uv`
+        (or image center if None). If `debug_draw_box=True`, returns the full RGB frame with
+        the crop box and (u, v) crosshair drawn on it for visual calibration verification.
+        """
+        latest_msg = None
+        with self._cam_sub.handle:
+            while True:
+                info = self._cam_sub.handle.take_message(self._cam_sub.msg_type, self._cam_sub.raw)
+                if info is None:
+                    break
+                latest_msg = info[0]
+
+        if latest_msg is None:
+            return None
+
+        h, w = latest_msg.height, latest_msg.width
+        img = np.frombuffer(latest_msg.data, dtype=np.uint8).reshape(h, w, 3)
+
+        if crop_size is None:
+            return img[:, :, ::-1].copy() if latest_msg.encoding == "bgr8" else img.copy()
+
+        if isinstance(crop_size, int):
+            crop_h = crop_w = crop_size
+        else:
+            crop_h, crop_w = int(crop_size[0]), int(crop_size[1])
+        crop_h = min(h, max(1, crop_h))
+        crop_w = min(w, max(1, crop_w))
+
+        cx_px = (w // 2) if center_uv is None else int(center_uv[0])
+        cy_px = (h // 2) if center_uv is None else int(center_uv[1])
+        y0 = int(np.clip(cy_px - crop_h // 2, 0, h - crop_h))
+        x0 = int(np.clip(cx_px - crop_w // 2, 0, w - crop_w))
+
+        if debug_draw_box:
+            rgb_full = img[:, :, ::-1].copy() if latest_msg.encoding == "bgr8" else img.copy()
+            cv2.rectangle(rgb_full, (x0, y0), (x0 + crop_w, y0 + crop_h), (0, 255, 255), 2)
+            cv2.drawMarker(rgb_full, (cx_px, cy_px), (255, 0, 255), cv2.MARKER_CROSS, 12, 2)
+            return rgb_full
+
+        crop = img[y0 : y0 + crop_h, x0 : x0 + crop_w]
+        return crop[:, :, ::-1].copy() if latest_msg.encoding == "bgr8" else crop.copy()
     
 #experiment helpers and signaling
     def send_experiment_signal(self, signal):
@@ -333,7 +648,7 @@ class ExperimentController(BreatheAndGazeController):
         total_error = np.ones(4)
         gaze_takeover = False
         set_velocity_coefficient = 0.8
-        while np.linalg.norm(total_error) > 0.01 and rclpy.ok():
+        while np.linalg.norm(total_error) > 0.05 and rclpy.ok():
             gaze_velocities, _, total_error = self.get_gaze_velocities(target_position=target_position_in_world,
                                                             target_orientation=target_orientation_in_world,
                                                             waist_ratio=0.35,
@@ -816,6 +1131,15 @@ class ExperimentController(BreatheAndGazeController):
             plt.xlabel('Time Steps')
             plt.ylabel('Effort Value')
             plt.legend()
+            
+        if hasattr(self, 'color_detector_gaze_error_buffer') and len(self.color_detector_gaze_error_buffer) > 0:
+            plt.figure(self.figure_index)
+            self.figure_index += 1
+            plt.plot(self.color_detector_gaze_error_buffer, label='Color Detection Gaze Error', color='blue')
+            plt.title('Color Detection Gaze Error Over Time')
+            plt.xlabel('Time Steps')
+            plt.ylabel('Error Norm')
+            plt.legend()
 
         
 class apf_generator_from_tf:
@@ -900,22 +1224,22 @@ class apf_generator_gauntlet:
         
         return self.generate_apf_force(apf_source_position_in_base, apf_target_position_in_base)
 
-def observer(experiment_controller: ExperimentController = None, frequency: int = 50):    
+def observer(ec: ExperimentController = None, frequency: int = 50):    
     human_apf_generator = apf_generator_gauntlet(apf_constant = 0.005, threshold_distance = 0.40, max_force = 1.5)
     def apply_joint_apf_velocity_command():
-        apf_force = human_apf_generator.get_apf_force_from_controller(experiment_controller) 
+        apf_force = human_apf_generator.get_apf_force_from_controller(ec) 
                 
         apf_velocity_command = np.concatenate((apf_force, np.zeros(3)))  # Assuming no rotational component
-        apf_joint_velocity_command = experiment_controller.get_inverse_jacobian() @ apf_velocity_command
+        apf_joint_velocity_command = ec.get_inverse_jacobian() @ apf_velocity_command
             
-        experiment_controller.joint_velocity_additive_modifier = apf_joint_velocity_command
+        ec.joint_velocity_additive_modifier = apf_joint_velocity_command
 
     human_distance_speed_scaler = cf.LinearScaler(min_input=1.2, max_input=2.4, min_output=0.3, max_output=1.0)
     speed_scale_smoother = cf.LinearFilter(alpha=0.5)
     def speed_setter():
         try:
-            human_position_in_world = experiment_controller.helmet_pose
-            human_position_in_base = (experiment_controller.world_to_base_homogeneous @ np.array([human_position_in_world[0],
+            human_position_in_world = ec.helmet_pose
+            human_position_in_base = (ec.world_to_base_homogeneous @ np.array([human_position_in_world[0],
                                                                                              human_position_in_world[1],
                                                                                              human_position_in_world[2],
                                                                                              1.0]).T)[:3]
@@ -925,7 +1249,7 @@ def observer(experiment_controller: ExperimentController = None, frequency: int 
             
             speed_scale = human_distance_speed_scaler.scale(distance_to_human)
             speed_scale = speed_scale_smoother.filter(speed_scale)
-            experiment_controller.scale_speeds(speed_scale)
+            ec.scale_speeds(speed_scale)
         except:
             pass
 
@@ -935,10 +1259,10 @@ def observer(experiment_controller: ExperimentController = None, frequency: int 
         nonlocal smallest_measured_distance
         
         current_state = None
-        gauntlet = experiment_controller.gauntlet_pose
-        markers = experiment_controller.mocap_markers
+        gauntlet = ec.gauntlet_pose
+        markers = ec.mocap_markers
         current_state = (
-            experiment_controller.gauntlet_tracked
+            ec.gauntlet_tracked
             and gauntlet is not None
             and bool(markers)
         )
@@ -951,7 +1275,7 @@ def observer(experiment_controller: ExperimentController = None, frequency: int 
                 smallest_measured_distance = min(smallest_measured_distance, distance)
                 if distance < HAND_OBJECT_HOLDING_DISTANCE_THRESHOLD:
                     current_state = True
-                    experiment_controller.humanheld_object_position = marker
+                    ec.humanheld_object_position = marker
                     break
                 
         last_two_seconds_states.append(current_state)
@@ -961,6 +1285,8 @@ def observer(experiment_controller: ExperimentController = None, frequency: int 
             
     is_adaptive = SESSION_TYPE == "adaptive"
     is_hand_avoidant = False
+    
+    human_holding_object_prev_state = False
      
     while rclpy.ok():
         loop_start_time = time.perf_counter()
@@ -971,11 +1297,12 @@ def observer(experiment_controller: ExperimentController = None, frequency: int 
         if is_adaptive:
             speed_setter()
 
-        experiment_controller.human_holding_object = is_human_holding_object()
-        hand_pos = experiment_controller.get_hand_position_in_world()
-        is_in_handover_safebox = experiment_controller.is_in_handover_safebox(hand_pos)[0]
-        if experiment_controller.human_holding_object and is_in_handover_safebox:
-            experiment_controller.state = 4
+        ec.human_holding_object = is_human_holding_object()
+        if ec.human_holding_object and not human_holding_object_prev_state:
+            ec.humanheld_object_color = None
+        human_holding_object_prev_state = ec.human_holding_object
+        hand_pos = ec.get_hand_position_in_world()
+        is_in_handover_safebox = ec.is_in_handover_safebox(hand_pos)[0]
 
         elapsed_time = time.perf_counter() - loop_start_time
         #print(f"Maximum allowed time: {1.0 / frequency * 1000:.2f} ms, Elapsed time in ms: {elapsed_time * 1000:.2f}", end="\r")
@@ -1027,56 +1354,70 @@ class machine_csc_executor():
 
 
 def tinker_machine(ec: ExperimentController = None):  
-    state_0 = "breathing_gazing"
-    state_1 = "holding"
+    breathing_gazing_state = 0
+    
+    holding_state = 1
     holding_csc_executor = None
-    state_2 = "placing"
+    
+    placing_state = 2
     placing_csc_executor = None
-    state_3 = "handover_give"
+    
+    handover_give_state = 3
     handover_give_csc_executor = None
-    state_4 = "handover_take"
+    
+    handover_take_state = 4
     handover_take_csc_executor = None
     
+    get_humanheld_color_state = 5
+    
+    exit_state = 999
+    
+    
     max_error = 0.001
-    
-    current_error = 0.0
-    
     last_breath = False
         
-    ec.state = 0
-    ec.prev_state = -1
+    ec.state = breathing_gazing_state
+    ec.prev_tick_state = -1
+    ec.prev_active_state = ec.state
     tick_counter = 1 #TODO: maybe there is a better way for this 
+    grabbed_crops = []
     
-    breathe_duration = 8.0  # seconds
+    breathe_duration = 999.0  # seconds
     while rclpy.ok():
+        ec.record_pose_history()
         joint_velocities = np.zeros(6)
         
-        if ec.state == 0:
-            if ec.prev_state != ec.state:
-                ec.prev_state = ec.state
-                ec.set_breathing_gazing(go_home=False)
+        if ec.state == breathing_gazing_state:
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
+                
+                if ec.prev_active_state != get_humanheld_color_state:
+                    ec.set_breathing_gazing(go_home=False)
             
-            joint_velocities = ec.breathe_and_gaze_step()
-        
+            joint_velocities, _ = ec.breathe_and_gaze_step()
+            
             if time.perf_counter() - ec.breathing_gazing_start_time > breathe_duration:
                 if not last_breath:
-                    ec.state = 1
+                    ec.state = holding_state
                 else:
-                    ec.state = 5
+                    ec.state = exit_state
+            
+            if ec.human_holding_object and ec.humanheld_object_color is None:
+                ec.state = get_humanheld_color_state
         
-        elif ec.state == 1:
-            if ec.prev_state != ec.state:
-                ec.prev_state = ec.state
+        elif ec.state == holding_state:
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
                 hold_csc = ec.discover_and_create_hold_csc()
                 if hold_csc is None:
-                    ec.state = 0
+                    ec.state = breathing_gazing_state
                 else:
                     ec.open_gripper()
                     holding_csc_executor = machine_csc_executor(name="holding_csc_executor",
                                                                 ec=ec,
                                                                 csc=hold_csc,
                                                                 max_error=max_error,
-                                                                next_state=2)
+                                                                next_state=placing_state)
             else:            
                 joint_velocities = holding_csc_executor.step()
                 
@@ -1084,14 +1425,14 @@ def tinker_machine(ec: ExperimentController = None):
                     ec.close_gripper()
                     holding_csc_executor = None
         
-        elif ec.state == 2:
-            if ec.prev_state != ec.state:
-                ec.prev_state = ec.state
+        elif ec.state == placing_state:
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
                 placing_csc_executor = machine_csc_executor(name="placing_csc_executor",
                                                             ec=ec,
                                                             csc=ec.create_place_csc(),
                                                             max_error=max_error,
-                                                            next_state=4)
+                                                            next_state=handover_take_state)
             
             joint_velocities = placing_csc_executor.step()
             
@@ -1101,15 +1442,15 @@ def tinker_machine(ec: ExperimentController = None):
                 breathe_duration = 600
                 last_breath = True
         
-        elif ec.state == 3:
-            if ec.prev_state != ec.state:
-                ec.prev_state = ec.state
+        elif ec.state == handover_give_state:
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
                 tick_counter = 1
                 handover_give_csc_executor = machine_csc_executor(name="handover_give_csc_executor",
                                                                   ec=ec,
                                                                   csc=ec.create_handover_to_hand_csc(),
                                                                   max_error=max_error,
-                                                                  next_state=4)
+                                                                  next_state=handover_take_state)
             
             if tick_counter % (ec.control_rate//5) == 0:
                 tick_counter = 0
@@ -1127,16 +1468,16 @@ def tinker_machine(ec: ExperimentController = None):
                 ec.open_gripper(wait_time=0.5)
                 handover_give_csc_executor = None
         
-        elif ec.state == 4:
-            if ec.prev_state != ec.state:
-                ec.prev_state = ec.state
+        elif ec.state == handover_take_state:
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
                 tick_counter = 1
                 ec.open_gripper()
                 handover_take_csc_executor = machine_csc_executor(name="handover_take_csc_executor",
                                                                   ec=ec,
                                                                   csc=ec.create_handover_from_hand_csc(),
                                                                   max_error=max_error,
-                                                                  next_state=2)
+                                                                  next_state=placing_state)
             
             if tick_counter % (ec.control_rate//5) == 0:
                 tick_counter = 0
@@ -1154,14 +1495,48 @@ def tinker_machine(ec: ExperimentController = None):
                 ec.close_gripper(wait_time=0.5)
                 handover_take_csc_executor = None
         
-        elif ec.state == 5:
+        elif ec.state == get_humanheld_color_state:
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
+                tick_counter = 0
+                grabbed_crops = []
+                
+                if ec.prev_active_state != breathing_gazing_state:
+                    ec.set_breathing_gazing(go_home=False)
+
+            if ec.human_holding_object:                    
+                joint_velocities, gaze_error = ec.breathe_and_gaze_step(
+                    target_in_world=ec.humanheld_object_position
+                )
+                
+                tick_counter += 1
+                poll_step = max(1, ec.control_rate // 100)  # check every 10 ms for new 30 FPS frames
+                if tick_counter % poll_step == 0 and ec.get_camera_angular_speed() < 1.0:
+                    img, uv = ec.grab_wrist_projected_crop(
+                        padding_px=50,
+                        debug_draw_box=False,
+                    )
+                    if img is not None:
+                        grabbed_crops.append(img)
+                        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                        ec.save_rgb_image(rgb_image=img, filename=f"{stamp}_{uv[0]}_{uv[1]}")
+
+                    if len(grabbed_crops) >= 3:
+                        ec.humanheld_object_color = ec.classify_object_color(grabbed_crops)
+                        ec.get_logger().info(f"Detected held object color: {ec.humanheld_object_color}")
+                        ec.state = breathing_gazing_state
+            else:
+                ec.state = breathing_gazing_state
+        
+        elif ec.state == exit_state:
             ec.stop_movement()
             return
         
-        if ec.prev_state != ec.state:
-            ec.get_logger().info(f"Transitioning to state: {ec.state}")
-            ec.stop_movement()  # Stop movement on state transition
-            joint_velocities = np.zeros(6)
+        if ec.prev_tick_state != ec.state:
+            if {ec.prev_tick_state, ec.state} != {breathing_gazing_state, get_humanheld_color_state}:
+                ec.stop_movement()
+                joint_velocities = np.zeros(6)
+            ec.prev_active_state = ec.prev_tick_state
         
         ec.publish_velocity_command(joint_velocities)
         ec.ros_rate.sleep() 
@@ -1185,7 +1560,8 @@ def visitor_demo_machine(ec: ExperimentController = None):
     last_breath = False
         
     ec.state = 0
-    ec.prev_state = -1
+    ec.prev_tick_state = -1
+    ec.prev_active_state = -1
     tick_counter = 0 #TODO: maybe there is a better way for this 
     
     breathe_duration = 25.0  # seconds
@@ -1193,11 +1569,11 @@ def visitor_demo_machine(ec: ExperimentController = None):
         joint_velocities = np.zeros(6)
         
         if ec.state == 0:
-            if ec.prev_state != ec.state:
-                ec.prev_state = ec.state
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
                 ec.set_breathing_gazing(go_home=False)
             
-            joint_velocities = ec.breathe_and_gaze_step()
+            joint_velocities, _ = ec.breathe_and_gaze_step()
         
             if time.perf_counter() - ec.breathing_gazing_start_time > breathe_duration:
                 if not last_breath:
@@ -1206,8 +1582,8 @@ def visitor_demo_machine(ec: ExperimentController = None):
                     ec.state = 5
         
         elif ec.state == 1:
-            if ec.prev_state != ec.state:
-                ec.prev_state = ec.state
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
                 hold_csc = ec.discover_and_create_hold_csc()
                 if hold_csc is None:
                     ec.state = 0
@@ -1226,8 +1602,8 @@ def visitor_demo_machine(ec: ExperimentController = None):
                     holding_csc_executor = None
         
         elif ec.state == 2:
-            if ec.prev_state != ec.state:
-                ec.prev_state = ec.state
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
                 placing_csc_executor = machine_csc_executor(name="placing_csc_executor",
                                                             ec=ec,
                                                             csc=ec.create_place_csc(),
@@ -1243,8 +1619,8 @@ def visitor_demo_machine(ec: ExperimentController = None):
                 last_breath = True
         
         elif ec.state == 3:
-            if ec.prev_state != ec.state:
-                ec.prev_state = ec.state
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
                 tick_counter = 0
                 handover_give_csc_executor = machine_csc_executor(name="handover_give_csc_executor",
                                                                   ec=ec,
@@ -1269,8 +1645,8 @@ def visitor_demo_machine(ec: ExperimentController = None):
                 handover_give_csc_executor = None
         
         elif ec.state == 4:
-            if ec.prev_state != ec.state:
-                ec.prev_state = ec.state
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
                 ec.handover_take_maf.reset()
                 ec.object_taken_from_hand = False
                 ec.open_gripper_async()
@@ -1286,7 +1662,7 @@ def visitor_demo_machine(ec: ExperimentController = None):
             ec.stop_movement()
             return
         
-        if ec.prev_state != ec.state:
+        if ec.prev_tick_state != ec.state:
             ec.get_logger().info(f"Transitioning to state: {ec.state}")
             ec.stop_movement()  # Stop movement on state transition
             joint_velocities = np.zeros(6)
@@ -1299,18 +1675,19 @@ def breathing_gazing_demo_machine(ec: ExperimentController = None):
     state_0 = "breathing_gazing"
             
     ec.state = 0
-    ec.prev_state = -1
+    ec.prev_tick_state = -1
+    ec.prev_active_state = -1
     
     breathe_duration = 180.0  # seconds
     while rclpy.ok():
         joint_velocities = np.zeros(6)
         
         if ec.state == 0:
-            if ec.prev_state != ec.state:
-                ec.prev_state = ec.state
+            if ec.prev_tick_state != ec.state:
+                ec.prev_tick_state = ec.state
                 ec.set_breathing_gazing(go_home=False)
             
-            joint_velocities = ec.breathe_and_gaze_step()
+            joint_velocities, _ = ec.breathe_and_gaze_step()
         
             if time.perf_counter() - ec.breathing_gazing_start_time > breathe_duration:
                     ec.state = 5
@@ -1320,7 +1697,7 @@ def breathing_gazing_demo_machine(ec: ExperimentController = None):
             ec.stop_movement()
             return
         
-        if ec.prev_state != ec.state:
+        if ec.prev_tick_state != ec.state:
             ec.get_logger().info(f"Transitioning to state: {ec.state}")
             ec.stop_movement()  # Stop movement on state transition
             joint_velocities = np.zeros(6)
@@ -1343,7 +1720,6 @@ def main(args=None):
         print("Starting main.")
                    
         experiment_controller.start_controller(speed=CONTROLLER_SPEED, go_home=True)
-        time.sleep(999)
                       
         experiment_controller.send_experiment_signal(START_VIDEO_RECORDING_SIGNAL)                      
         tinker_machine(experiment_controller)        

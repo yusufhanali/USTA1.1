@@ -14,6 +14,8 @@ HANDOVER_SAFEBOX_MAX = np.array([1.45,  0.50, 1.40], dtype=float)
 
 PICK_UP_AREA = np.array([np.array([1.03, -0.49]), np.array([1.44, -0.49]), np.array([1.44, -0.04]), np.array([1.03, -0.04])])
 PLACEMENT_AREA = np.array([np.array([1.35, 0.52]), np.array([1.23, 0.52]), np.array([1.10, 0.52]), np.array([1.35, 0.37]), np.array([1.23, 0.37]), np.array([1.10, 0.37])])
+
+COLOR_DETECTION_CAMERA_TOPIC = "/yifan/wrist/color/image_raw"
 # --------------- PICK, PLACE AND INTERACTION CONFIGURATION ---------------
 
 

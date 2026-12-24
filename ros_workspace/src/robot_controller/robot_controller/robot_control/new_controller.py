@@ -779,11 +779,12 @@ class NewController(Node):
         self.gripper.move_gripper(pos, speed, force)
         self.get_logger().info(f"Gripper moved to position: {pos}.")
 
-    def stop_movement(self):
+    def stop_movement(self, verbose=True):
         vel_msg = Float64MultiArray()
         vel_msg.data = np.zeros(6, dtype=float)
         self.velocityControllerPub.publish(vel_msg)
-        self.get_logger().info("Movement stopped.")
+        if verbose:
+            self.get_logger().info("Movement stopped.")
        
     def go_to_joint_pos(self, desired_joint_positions, speed=None):
         if speed is None:
