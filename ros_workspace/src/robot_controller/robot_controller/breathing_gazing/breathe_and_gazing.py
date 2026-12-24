@@ -113,7 +113,10 @@ class BreatheAndGazeController(NewController):
                 self.init_breather()
                 self.breathe_controller.reset()
                 
-            self.breathing_gazing_start_time = time.time()
+            self.breathing_gazing_start_time = time.perf_counter()
+            if self.log_frequencies:
+                self.freq_start_time = time.perf_counter()
+                
         except Exception as e:
             print("Error in setting breathing and gazing: ", traceback.format_exc())
             self.stop_movement()
@@ -344,7 +347,7 @@ class BreatheAndGazeController(NewController):
         forward = self.forward_smoother.filter(forward)
         if self.log_breath_forwards:
             self.breath_forwards.append(forward)
-        breathe_velocities, self.breathing_task, cx, cz = self.get_breathe_velocities(forward_movement = forward) #wedge_forward.scale((time.time() - start_time)%10))
+        breathe_velocities, self.breathing_task, cx, cz = self.get_breathe_velocities(forward_movement = forward)
         self.breathe_velocities = breathe_velocities
         if self.log_gaze_corrections:
             self.cx_arr.append(cx)
@@ -405,8 +408,8 @@ class BreatheAndGazeController(NewController):
     
     def breathe_and_gaze_step(self):
         if self.log_frequencies:
-                self.freqs.append(1.0 / (time.time() - self.freq_start_time))
-                self.freq_start_time = time.time()
+                self.freqs.append(1.0 / (time.perf_counter() - self.freq_start_time))
+                self.freq_start_time = time.perf_counter()
                 
         breathe_velocities = np.zeros(self.num_of_breathing_joints)
         gaze_velocities = np.zeros(self.num_of_gazing_joints)
@@ -527,8 +530,8 @@ def main(args=None):
         print(f"Running for {runtime} seconds with target frequency of {target_frequency} Hz.")
         breathing_gazing_controller.change_control_rate(target_frequency)
                         
-        start_time = time.time()
-        while rclpy.ok() and (time.time() - start_time) < runtime:
+        start_time = time.perf_counter()
+        while rclpy.ok() and (time.perf_counter() - start_time) < runtime:
                                     
             total_velocities = breathing_gazing_controller.breathe_and_gaze_step()
             breathing_gazing_controller.publish_velocity_command(total_velocities)

@@ -7,8 +7,10 @@ PICK_UP_MIN_HEIGHT = 0.75
 MAX_REACHABLE_DISTANCE = 0.85
 
 MIN_DISTANCE_TO_HAND = 0.08  # Minimum distance from the hand to consider an object holdable
+HAND_OBJECT_HOLDING_DISTANCE_THRESHOLD = 0.10  # Distance from the hand to hold an object
 
-HANDOVER_SAFEBOX = np.array([np.array([1.03, -0.49]), np.array([1.44, -0.49]), np.array([1.44, -0.04]), np.array([1.03, -0.04])])
+HANDOVER_SAFEBOX_MIN = np.array([1.05, -0.35, 0.95], dtype=float)
+HANDOVER_SAFEBOX_MAX = np.array([1.45,  0.50, 1.40], dtype=float)
 
 PICK_UP_AREA = np.array([np.array([1.03, -0.49]), np.array([1.44, -0.49]), np.array([1.44, -0.04]), np.array([1.03, -0.04])])
 PLACEMENT_AREA = np.array([np.array([1.35, 0.52]), np.array([1.23, 0.52]), np.array([1.10, 0.52]), np.array([1.35, 0.37]), np.array([1.23, 0.37]), np.array([1.10, 0.37])])

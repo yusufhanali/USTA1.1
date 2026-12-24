@@ -9,10 +9,12 @@ import rclpy
 from rclpy.signals import SignalHandlerOptions
 
 from scipy.spatial.transform import Rotation as R
+import collections
 import matplotlib.pyplot as plt
 
 from geometry_msgs.msg import PointStamped
 from std_msgs.msg import Bool, Float32MultiArray, String
+from visualization_msgs.msg import MarkerArray
 
 from .exp_config import *
 from robot_control.new_controller import spin_thread, CubicSplineController
@@ -52,6 +54,9 @@ class ExperimentController(BreatheAndGazeController):
         
         self.handover_take_maf = cf.MovingAverageFilter(window_size=self.control_rate * 1)
         self.object_taken_from_hand = False
+        
+        self.human_holding_object = False
+        self.humanheld_object_position = None
     
     def __init__(self, name = "experiment_controller", use_helmet=True, use_fake_target=False, use_face_detection=False, do_breathing=True, do_gazing=True):
         super().__init__(name, use_helmet=use_helmet, use_fake_target=use_fake_target, use_face_detection=use_face_detection, do_breathing=do_breathing, do_gazing=do_gazing)
@@ -225,12 +230,25 @@ class ExperimentController(BreatheAndGazeController):
         
         return hand_in_base_position, handover_orientation
     
-    def calculate_outward_handover_pose(self):
+    def calculate_outward_handover_give_pose(self):
         hand_in_base_position = self.get_hand_position_in_base()
         hand_in_base_position[2] += 0.025  # Raise the hand position slightly to avoid collision
         hand_in_base_position, handover_orientation_in_base = self.create_outwards_frame(hand_in_base_position)
         
         return hand_in_base_position, handover_orientation_in_base
+
+    def calculate_outward_handover_take_pose(self, marker_position=None):
+        if marker_position is None:
+            target_position = self.get_hand_position_in_base()
+            target_position[2] += 0.035
+        else:
+            target_position = self.world_to_base_homogeneous @ np.array([marker_position[0], marker_position[1], marker_position[2], 1.0]).T
+            target_position = target_position[:3]
+            target_position[2] -= 0.025
+
+        target_position, handover_orientation_in_base = self.create_outwards_frame(target_position)
+        
+        return target_position, handover_orientation_in_base
 
     def get_tangential_direction(self, start_point=None, end_point=None):
         """
@@ -433,6 +451,23 @@ class ExperimentController(BreatheAndGazeController):
         
         return True
 
+    def is_in_handover_safebox(self, position_in_world):
+        """
+        Checks if the position is in the HANDOVER_SAFEBOX defined in the config.
+    
+        Args:
+            position_in_world (np.array): The position in the world frame.
+    
+        Returns:
+            inside (bool): True if the object is in safebox, False otherwise.
+            projection (np.array): Projection of the position to the closest point in the box, the position itself if inside the box.
+        """
+        pos = np.asarray(position_in_world[:3], dtype=float)
+        projection = np.clip(pos, HANDOVER_SAFEBOX_MIN, HANDOVER_SAFEBOX_MAX)
+
+        inside = bool(np.array_equal(pos, projection))
+        return inside, projection
+
 #movement and trajectory planners
     def create_hold_csc(self, object_pose=None, speed=None, minimize_wrist_rotation=True):
         """
@@ -517,7 +552,28 @@ class ExperimentController(BreatheAndGazeController):
         if speed is None:
             speed = self.speed
         
-        hand_in_base_position, handover_orientation = self.calculate_outward_handover_pose()
+        hand_in_base_position, handover_orientation = self.calculate_outward_handover_give_pose()
+        
+        current_position = self.get_current_coordinate()
+        tangential_direction = self.get_tangential_direction(start_point=current_position, end_point=hand_in_base_position)        
+        if self.get_current_coordinate()[2] < 0.15:
+            tangential_direction[2] = 0.5
+        else:
+            tangential_direction[2] = 0.0
+        
+        cubic_spline_controller = self.create_cubic_spline_controller(start_point=current_position,
+                                                                      end_point=hand_in_base_position,
+                                                                      start_derivative= tangential_direction,#movement_direction * 0.3,  # Example start derivative
+                                                                      end_derivative=[0.0, 0.0, -0.2],  # Example end derivative
+                                                                      desired_orientation=handover_orientation,
+                                                                      speed=speed)
+        return cubic_spline_controller
+
+    def create_handover_from_hand_csc(self, speed=None):
+        if speed is None:
+            speed = self.speed
+        
+        hand_in_base_position, handover_orientation = self.calculate_outward_handover_take_pose(self.is_in_handover_safebox(self.humanheld_object_position)[1])
         
         current_position = self.get_current_coordinate()
         tangential_direction = self.get_tangential_direction(start_point=current_position, end_point=hand_in_base_position)        
@@ -684,7 +740,7 @@ class ExperimentController(BreatheAndGazeController):
         if speed is None:
             speed = self.speed
         
-        hand_in_base_position, handover_orientation = self.calculate_outward_handover_pose()
+        hand_in_base_position, handover_orientation = self.calculate_outward_handover_give_pose()
         
         current_position = self.get_current_coordinate()
         movement_direction = (hand_in_base_position - current_position) * [1.0, 1.0, 0.0]  # Only consider x and y for direction
@@ -704,7 +760,7 @@ class ExperimentController(BreatheAndGazeController):
                 tick_counter = 0
 
                 if current_error > 0.05: #stop once the eef is close enough to the hand, to avoid shaking
-                    hand_in_base_position, handover_orientation = self.calculate_outward_handover_pose()
+                    hand_in_base_position, handover_orientation = self.calculate_outward_handover_give_pose()
                     cubic_spline_controller.set_end_point(hand_in_base_position)
                     cubic_spline_controller.set_desired_orientation(handover_orientation)
 
@@ -843,8 +899,8 @@ class apf_generator_gauntlet:
         apf_target_position_in_base = controller.get_current_coordinate()
         
         return self.generate_apf_force(apf_source_position_in_base, apf_target_position_in_base)
- 
-def observer(experiment_controller: ExperimentController = None, frequency: int = 30):    
+
+def observer(experiment_controller: ExperimentController = None, frequency: int = 50):    
     human_apf_generator = apf_generator_gauntlet(apf_constant = 0.005, threshold_distance = 0.40, max_force = 1.5)
     def apply_joint_apf_velocity_command():
         apf_force = human_apf_generator.get_apf_force_from_controller(experiment_controller) 
@@ -870,15 +926,44 @@ def observer(experiment_controller: ExperimentController = None, frequency: int 
             speed_scale = human_distance_speed_scaler.scale(distance_to_human)
             speed_scale = speed_scale_smoother.filter(speed_scale)
             experiment_controller.scale_speeds(speed_scale)
-            print(f"Distance to human: {distance_to_human:.2f}, Speed scale: {speed_scale:.2f}", end="\r")
         except:
             pass
-    
+
+    last_two_seconds_states = collections.deque(maxlen=1*frequency)
+    smallest_measured_distance = 0
+    def is_human_holding_object():
+        nonlocal smallest_measured_distance
+        
+        current_state = None
+        gauntlet = experiment_controller.gauntlet_pose
+        markers = experiment_controller.mocap_markers
+        current_state = (
+            experiment_controller.gauntlet_tracked
+            and gauntlet is not None
+            and bool(markers)
+        )
+        
+        if current_state:
+            current_state = False
+            smallest_measured_distance = 999
+            for marker in markers.values():
+                distance = np.linalg.norm(gauntlet[:3] - marker)
+                smallest_measured_distance = min(smallest_measured_distance, distance)
+                if distance < HAND_OBJECT_HOLDING_DISTANCE_THRESHOLD:
+                    current_state = True
+                    experiment_controller.humanheld_object_position = marker
+                    break
+                
+        last_two_seconds_states.append(current_state)
+        is_holding = sum(last_two_seconds_states) > last_two_seconds_states.maxlen / 2
+        
+        return is_holding
+            
     is_adaptive = SESSION_TYPE == "adaptive"
     is_hand_avoidant = False
-      
+     
     while rclpy.ok():
-        loop_start_time = time.time()
+        loop_start_time = time.perf_counter()
         
         if is_hand_avoidant:
             apply_joint_apf_velocity_command()
@@ -886,7 +971,13 @@ def observer(experiment_controller: ExperimentController = None, frequency: int 
         if is_adaptive:
             speed_setter()
 
-        elapsed_time = time.time() - loop_start_time
+        experiment_controller.human_holding_object = is_human_holding_object()
+        hand_pos = experiment_controller.get_hand_position_in_world()
+        is_in_handover_safebox = experiment_controller.is_in_handover_safebox(hand_pos)[0]
+        if experiment_controller.human_holding_object and is_in_handover_safebox:
+            experiment_controller.state = 4
+
+        elapsed_time = time.perf_counter() - loop_start_time
         #print(f"Maximum allowed time: {1.0 / frequency * 1000:.2f} ms, Elapsed time in ms: {elapsed_time * 1000:.2f}", end="\r")
         sleep_time = max(0, (1.0 / frequency) - elapsed_time)
         time.sleep(sleep_time)
@@ -935,7 +1026,7 @@ class machine_csc_executor():
         return joint_velocities
 
 
-def demo_machine(ec: ExperimentController = None):  
+def tinker_machine(ec: ExperimentController = None):  
     state_0 = "breathing_gazing"
     state_1 = "holding"
     holding_csc_executor = None
@@ -954,10 +1045,9 @@ def demo_machine(ec: ExperimentController = None):
         
     ec.state = 0
     ec.prev_state = -1
-    tick_counter = 0 #TODO: maybe there is a better way for this 
+    tick_counter = 1 #TODO: maybe there is a better way for this 
     
-    breathe_duration = 30.0  # seconds
-    start_time = time.time()
+    breathe_duration = 8.0  # seconds
     while rclpy.ok():
         joint_velocities = np.zeros(6)
         
@@ -968,9 +1058,9 @@ def demo_machine(ec: ExperimentController = None):
             
             joint_velocities = ec.breathe_and_gaze_step()
         
-            if time.time() - ec.breathing_gazing_start_time > breathe_duration:
+            if time.perf_counter() - ec.breathing_gazing_start_time > breathe_duration:
                 if not last_breath:
-                    ec.state = 5
+                    ec.state = 1
                 else:
                     ec.state = 5
         
@@ -986,7 +1076,7 @@ def demo_machine(ec: ExperimentController = None):
                                                                 ec=ec,
                                                                 csc=hold_csc,
                                                                 max_error=max_error,
-                                                                next_state=3)
+                                                                next_state=2)
             else:            
                 joint_velocities = holding_csc_executor.step()
                 
@@ -1001,7 +1091,7 @@ def demo_machine(ec: ExperimentController = None):
                                                             ec=ec,
                                                             csc=ec.create_place_csc(),
                                                             max_error=max_error,
-                                                            next_state=0)
+                                                            next_state=4)
             
             joint_velocities = placing_csc_executor.step()
             
@@ -1014,7 +1104,7 @@ def demo_machine(ec: ExperimentController = None):
         elif ec.state == 3:
             if ec.prev_state != ec.state:
                 ec.prev_state = ec.state
-                tick_counter = 0
+                tick_counter = 1
                 handover_give_csc_executor = machine_csc_executor(name="handover_give_csc_executor",
                                                                   ec=ec,
                                                                   csc=ec.create_handover_to_hand_csc(),
@@ -1025,7 +1115,7 @@ def demo_machine(ec: ExperimentController = None):
                 tick_counter = 0
             
                 if handover_give_csc_executor.current_error > 0.02:
-                    hand_in_base_position, handover_orientation = ec.calculate_outward_handover_pose()
+                    hand_in_base_position, handover_orientation = ec.calculate_outward_handover_give_pose()
                     handover_give_csc_executor.csc.set_end_point(hand_in_base_position)
                     handover_give_csc_executor.csc.set_desired_orientation(handover_orientation)
             
@@ -1040,15 +1130,29 @@ def demo_machine(ec: ExperimentController = None):
         elif ec.state == 4:
             if ec.prev_state != ec.state:
                 ec.prev_state = ec.state
-                ec.handover_take_maf.reset()
-                ec.object_taken_from_hand = False
-                ec.open_gripper_async()
-                ec.go_to_home_pos()
-                
-            ec.take_object_from_hand()
+                tick_counter = 1
+                ec.open_gripper()
+                handover_take_csc_executor = machine_csc_executor(name="handover_take_csc_executor",
+                                                                  ec=ec,
+                                                                  csc=ec.create_handover_from_hand_csc(),
+                                                                  max_error=max_error,
+                                                                  next_state=2)
             
-            if ec.object_taken_from_hand:
-                ec.state = 2
+            if tick_counter % (ec.control_rate//5) == 0:
+                tick_counter = 0
+            
+                if handover_take_csc_executor.current_error > 0.01:
+                    hand_in_base_position, handover_orientation = ec.calculate_outward_handover_take_pose(ec.is_in_handover_safebox(ec.humanheld_object_position)[1])
+                    handover_take_csc_executor.csc.set_end_point(hand_in_base_position)
+                    handover_take_csc_executor.csc.set_desired_orientation(handover_orientation)
+            
+            joint_velocities = handover_take_csc_executor.step()
+            
+            tick_counter += 1
+            
+            if handover_take_csc_executor.exited:
+                ec.close_gripper(wait_time=0.5)
+                handover_take_csc_executor = None
         
         elif ec.state == 5:
             ec.stop_movement()
@@ -1085,7 +1189,6 @@ def visitor_demo_machine(ec: ExperimentController = None):
     tick_counter = 0 #TODO: maybe there is a better way for this 
     
     breathe_duration = 25.0  # seconds
-    start_time = time.time()
     while rclpy.ok():
         joint_velocities = np.zeros(6)
         
@@ -1096,7 +1199,7 @@ def visitor_demo_machine(ec: ExperimentController = None):
             
             joint_velocities = ec.breathe_and_gaze_step()
         
-            if time.time() - ec.breathing_gazing_start_time > breathe_duration:
+            if time.perf_counter() - ec.breathing_gazing_start_time > breathe_duration:
                 if not last_breath:
                     ec.state = 1
                 else:
@@ -1153,7 +1256,7 @@ def visitor_demo_machine(ec: ExperimentController = None):
                 tick_counter = 0
             
                 if handover_give_csc_executor.current_error > 0.02:
-                    hand_in_base_position, handover_orientation = ec.calculate_outward_handover_pose()
+                    hand_in_base_position, handover_orientation = ec.calculate_outward_handover_give_pose()
                     handover_give_csc_executor.csc.set_end_point(hand_in_base_position)
                     handover_give_csc_executor.csc.set_desired_orientation(handover_orientation)
             
@@ -1177,6 +1280,7 @@ def visitor_demo_machine(ec: ExperimentController = None):
             
             if ec.object_taken_from_hand:
                 ec.state = 2
+                ec.object_taken_from_hand = False
         
         elif ec.state == 5:
             ec.stop_movement()
@@ -1208,7 +1312,7 @@ def breathing_gazing_demo_machine(ec: ExperimentController = None):
             
             joint_velocities = ec.breathe_and_gaze_step()
         
-            if time.time() - ec.breathing_gazing_start_time > breathe_duration:
+            if time.perf_counter() - ec.breathing_gazing_start_time > breathe_duration:
                     ec.state = 5
         
         
@@ -1239,9 +1343,10 @@ def main(args=None):
         print("Starting main.")
                    
         experiment_controller.start_controller(speed=CONTROLLER_SPEED, go_home=True)
+        time.sleep(999)
                       
         experiment_controller.send_experiment_signal(START_VIDEO_RECORDING_SIGNAL)                      
-        visitor_demo_machine(experiment_controller)        
+        tinker_machine(experiment_controller)        
         experiment_controller.send_experiment_signal(STOP_VIDEO_RECORDING_SIGNAL)
         
         experiment_controller.stop_movement()

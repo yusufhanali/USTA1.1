@@ -180,7 +180,7 @@ class UR5eWatchdog(Node):
         self.joint_velocities_real = []
         self.joint_velocities_received = []
         self.joint_velocities_sent = []
-        self.log_joint_velocities = True
+        self.log_joint_velocities = False
         
 
     def joint_state_callback(self, msg):

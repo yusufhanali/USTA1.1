@@ -331,7 +331,7 @@ def observer(experiment_controller: ExperimentController = None, frequency: int 
     human_apf_generator = apf_generator(apf_source_name = "rigid_body_9", apf_constant = 0.005, threshold_distance = 0.40, max_force = 1.5)
 
     while rclpy.ok():
-        loop_start_time = time.time()
+        loop_start_time = time.perf_counter()
         
         apf_force = human_apf_generator.get_apf_force_from_controller(experiment_controller) 
         
@@ -340,7 +340,7 @@ def observer(experiment_controller: ExperimentController = None, frequency: int 
             
         experiment_controller.joint_velocity_additive_modifier = apf_joint_velocity_command
 
-        elapsed_time = time.time() - loop_start_time
+        elapsed_time = time.perf_counter() - loop_start_time
         #print(f"Maximum allowed time: {1.0 / frequency * 1000:.2f} ms, Elapsed time in ms: {elapsed_time * 1000:.2f}", end="\r")
         sleep_time = max(0, (1.0 / frequency) - elapsed_time)
         time.sleep(sleep_time)

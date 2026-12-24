@@ -12,7 +12,7 @@ from tf2_ros.transform_listener import TransformListener
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64MultiArray
 from visualization_msgs.msg import Marker, MarkerArray
-from geometry_msgs.msg import Point
+from geometry_msgs.msg import Point, Quaternion
 from mocap4r2_msgs.msg import RigidBodies, Markers, RigidBody, Marker as MocapMarker
 
 import numpy as np
@@ -521,6 +521,13 @@ class NewController(Node):
         self.gauntlet_pose = None
         self.mocap_markers = None
         
+        self.helmet_tracked = False
+        self.gauntlet_tracked = False
+        self._prev_raw_helmet = None
+        self._helmet_frozen_frames = 0
+        self._prev_raw_gauntlet = None
+        self._gauntlet_frozen_frames = 0
+        
         self.rigid_body_sub = self.create_subscription(RigidBodies, '/mocap/rigid_bodies', self.mocap_rigid_body_callback, 1)
         self.marker_sub = self.create_subscription(Markers, '/mocap/markers', self.mocap_marker_callback, 1)
         
@@ -613,7 +620,7 @@ class NewController(Node):
         self.end_effector_poses = []
         self.log_end_effector_poses = False
         
-        self.freq_start_time = time.time()
+        self.freq_start_time = time.perf_counter()
         self.freqs = []
         self.log_frequencies = False
 
@@ -699,22 +706,44 @@ class NewController(Node):
                                             msg.effort[4]])         
 
     def mocap_rigid_body_callback(self, msg):        
+        helmet_seen = False
+        gauntlet_seen = False
         for rigid_body in msg.rigidbodies:
             if rigid_body.streaming_id == 2:
+                helmet_seen = True
                 rigid_body_matrix = linalg_utils.quaternion_to_homogeneous_matrix(np.array([rigid_body.pose.orientation.x, rigid_body.pose.orientation.y, rigid_body.pose.orientation.z, rigid_body.pose.orientation.w]), np.array([rigid_body.pose.position.x, rigid_body.pose.position.y, rigid_body.pose.position.z]))
                 transformed_matrix = self.map_y_up_to_world_homogeneous @ rigid_body_matrix
                 transformed_orientation = linalg_utils.rotation_matrix_to_quaternion(transformed_matrix[:3, :3])
                 transformed_position = transformed_matrix[:3, 3]
 
-                self.helmet_pose = np.array([transformed_position[0], transformed_position[1], transformed_position[2], transformed_orientation[0], transformed_orientation[1], transformed_orientation[2], transformed_orientation[3]])
-            
+                helmet_pose = np.array([transformed_position[0], transformed_position[1], transformed_position[2], transformed_orientation[0], transformed_orientation[1], transformed_orientation[2], transformed_orientation[3]])
+                helmet_raw_pos = (helmet_pose[0], helmet_pose[1], helmet_pose[2])
+                if helmet_raw_pos == self._prev_raw_helmet:
+                    self._helmet_frozen_frames +=1
+                else:
+                    self._prev_raw_helmet = helmet_raw_pos
+                    self._helmet_frozen_frames = 0
+                    self.helmet_pose = helmet_pose
+                
             elif rigid_body.streaming_id == 9:
+                gauntlet_seen = True
                 rigid_body_matrix = linalg_utils.quaternion_to_homogeneous_matrix(np.array([rigid_body.pose.orientation.x, rigid_body.pose.orientation.y, rigid_body.pose.orientation.z, rigid_body.pose.orientation.w]), np.array([rigid_body.pose.position.x, rigid_body.pose.position.y, rigid_body.pose.position.z]))
                 transformed_matrix = self.map_y_up_to_world_homogeneous @ rigid_body_matrix
                 transformed_orientation = linalg_utils.rotation_matrix_to_quaternion(transformed_matrix[:3, :3])
                 transformed_position = transformed_matrix[:3, 3]
                 
-                self.gauntlet_pose = np.array([transformed_position[0], transformed_position[1], transformed_position[2], transformed_orientation[0], transformed_orientation[1], transformed_orientation[2], transformed_orientation[3]])
+                gauntlet_pose = np.array([transformed_position[0], transformed_position[1], transformed_position[2], transformed_orientation[0], transformed_orientation[1], transformed_orientation[2], transformed_orientation[3]])
+                gauntlet_raw_pos = (gauntlet_pose[0], gauntlet_pose[1], gauntlet_pose[2])
+                if gauntlet_raw_pos == self._prev_raw_gauntlet:
+                    self._gauntlet_frozen_frames +=1
+                else:
+                    self._prev_raw_gauntlet = gauntlet_raw_pos
+                    self._gauntlet_frozen_frames = 0
+                    self.gauntlet_pose = gauntlet_pose
+                    
+        self.helmet_tracked = helmet_seen and any(helmet_raw_pos) and (self._helmet_frozen_frames < 10)
+        self.gauntlet_tracked = gauntlet_seen and any(gauntlet_raw_pos) and (self._gauntlet_frozen_frames < 10)
+
 
     def mocap_marker_callback(self, msg):        
         new_markers = {}
@@ -767,9 +796,7 @@ class NewController(Node):
         velocity_command = trajectory / delta_t
         self.get_logger().info(f"desired_joint_positions: {desired_joint_positions}")
         self.get_logger().info(f"velocity_command: {velocity_command}")
-        
-        start_time = time.time()
-        
+                
         position_error = np.linalg.norm(desired_joint_positions - self.joint_states_global["pos"])        
         soft_start_stop_filter = control_and_filters.WedgeShapedScaler(min_input=0.0, max_input=position_error, entry_distance=0.2*position_error, exit_distance=0.2*position_error, peak_output=1.0, min_output=0.25)
         
@@ -954,93 +981,294 @@ class NewController(Node):
             self.get_logger().info(f"Error: {np.linalg.norm(desired_coordinate - self.get_current_coordinate())}")
         
         
-    def publish_marker(self, marker):
+    def _create_marker(
+        self,
+        marker_type,
+        frame="base",
+        ns="marker",
+        marker_id=0,
+        position=(0.0, 0.0, 0.0),
+        orientation=(0.0, 0.0, 0.0, 1.0),
+        scale=(0.04, 0.04, 0.04),
+        color=(0.0, 1.0, 0.0, 1.0),
+        action=Marker.ADD,
+    ):
+        marker = Marker()
+        marker.header.frame_id = str(frame)
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns = str(ns)
+        marker.id = int(marker_id)
+        marker.type = marker_type
+        marker.action = action
+        marker.scale.x = float(scale[0])
+        marker.scale.y = float(scale[1])
+        marker.scale.z = float(scale[2])
+        marker.color.r = float(color[0])
+        marker.color.g = float(color[1])
+        marker.color.b = float(color[2])
+        marker.color.a = float(color[3])
+        marker.pose.position = Point(
+            x=float(position[0]),
+            y=float(position[1]),
+            z=float(position[2]),
+        )
+        marker.pose.orientation = Quaternion(
+            x=float(orientation[0]),
+            y=float(orientation[1]),
+            z=float(orientation[2]),
+            w=float(orientation[3]),
+        )
+        return marker
+
+    def publish_marker(self, marker=None):
         if not isinstance(marker, Marker):
-            self.get_logger().info("Error: marker is not of type Marker.")
+            self.get_logger().warn("publish_marker expected a visualization_msgs/Marker.")
             return
         self.marker_publisher.publish(marker)
-    
-    def publish_marker_array(self, marker_array):
-        if not isinstance(marker_array, MarkerArray):
-            self.get_logger().info("Error: marker_array is not of type MarkerArray.")
+
+    def publish_marker_array(self, marker_array=None):
+        if isinstance(marker_array, (list, tuple)):
+            msg = MarkerArray()
+            msg.markers = list(marker_array)
+            marker_array = msg
+        elif not isinstance(marker_array, MarkerArray):
+            self.get_logger().warn("publish_marker_array expected a MarkerArray or list/tuple of Markers.")
             return
         self.marker_array_publisher.publish(marker_array)
-  
-    def publish_arrow(self, start_pos = np.zeros(3), end_pos = np.zeros(3), frame = "base", id = 0, color = (0.0, 0.0, 1.0, 1.0)):
-        # Publish an arrow from start_pos to curr_target
-        arrow_marker = Marker()
-        arrow_marker.header.frame_id = frame
-        arrow_marker.header.stamp = self.get_clock().now().to_msg()
-        arrow_marker.ns = "arrow"
-        arrow_marker.id = id
-        arrow_marker.type = Marker.ARROW
-        arrow_marker.action = Marker.ADD
-        arrow_marker.scale.x = 0.02  # Arrow shaft diameter
-        arrow_marker.scale.y = 0.04  # Arrow head diameter
-        arrow_marker.scale.z = 0.04  # Arrow head length
-        arrow_marker.color.r = color[0]
-        arrow_marker.color.g = color[1]
-        arrow_marker.color.b = color[2]
-        arrow_marker.color.a = color[3]
 
-        # Set the arrow start and end points
+    def get_arrow_marker(
+        self,
+        start_pos=(0.0, 0.0, 0.0),
+        end_pos=(0.0, 0.0, 0.0),
+        frame="base",
+        id=0,
+        color=(0.0, 0.0, 1.0, 1.0),
+        shaft_diameter=0.02,
+        head_diameter=0.04,
+        head_length=0.04,
+        ns="arrow",
+    ):
+        arrow_marker = self._create_marker(
+            marker_type=Marker.ARROW,
+            frame=frame,
+            ns=ns,
+            marker_id=id,
+            scale=(shaft_diameter, head_diameter, head_length),
+            color=color,
+        )
         arrow_marker.points = [
-            Point(x=start_pos[0], y=start_pos[1], z=start_pos[2]),
-            Point(x=end_pos[0], y=end_pos[1], z=end_pos[2]),
+            Point(x=float(start_pos[0]), y=float(start_pos[1]), z=float(start_pos[2])),
+            Point(x=float(end_pos[0]), y=float(end_pos[1]), z=float(end_pos[2])),
         ]
+        return arrow_marker
 
-        # Publish the arrow marker
-        self.publish_marker(arrow_marker)
+    def publish_arrow(
+        self,
+        start_pos=(0.0, 0.0, 0.0),
+        end_pos=(0.0, 0.0, 0.0),
+        frame="base",
+        id=0,
+        color=(0.0, 0.0, 1.0, 1.0),
+        shaft_diameter=0.02,
+        head_diameter=0.04,
+        head_length=0.04,
+        ns="arrow",
+    ):
+        self.publish_marker(
+            self.get_arrow_marker(
+                start_pos=start_pos,
+                end_pos=end_pos,
+                frame=frame,
+                id=id,
+                color=color,
+                shaft_diameter=shaft_diameter,
+                head_diameter=head_diameter,
+                head_length=head_length,
+                ns=ns,
+            )
+        )
 
-    def publish_ball(self, position = np.zeros(3), radius=0.02, marker_id=0, frame="base", color=(0.0, 1.0, 0.0, 1.0)):
-        ball_marker = Marker()
-        ball_marker.header.frame_id = frame
-        ball_marker.header.stamp = self.get_clock().now().to_msg()
-        ball_marker.ns = "ball"
-        ball_marker.id = marker_id
-        ball_marker.type = Marker.SPHERE
-        ball_marker.action = Marker.ADD
-        ball_marker.scale.x = radius * 2  # Diameter in x
-        ball_marker.scale.y = radius * 2  # Diameter in y
-        ball_marker.scale.z = radius * 2  # Diameter in z
-        ball_marker.color.r = color[0]
-        ball_marker.color.g = color[1]
-        ball_marker.color.b = color[2]
-        ball_marker.color.a = color[3]
+    def get_ball_marker(
+        self,
+        position=(0.0, 0.0, 0.0),
+        radius=0.02,
+        marker_id=0,
+        frame="base",
+        color=(0.0, 1.0, 0.0, 1.0),
+        ns="ball",
+    ):
+        diameter = radius * 2.0
+        return self._create_marker(
+            marker_type=Marker.SPHERE,
+            frame=frame,
+            ns=ns,
+            marker_id=marker_id,
+            position=position,
+            scale=(diameter, diameter, diameter),
+            color=color,
+        )
 
-        # Set the ball position
-        ball_marker.pose.position = Point(x=position[0], y=position[1], z=position[2])
-        ball_marker.pose.orientation.w = 1.0  # No rotation
+    def publish_ball(
+        self,
+        position=(0.0, 0.0, 0.0),
+        radius=0.02,
+        marker_id=0,
+        frame="base",
+        color=(0.0, 1.0, 0.0, 1.0),
+        ns="ball",
+    ):
+        self.publish_marker(
+            self.get_ball_marker(
+                position=position,
+                radius=radius,
+                marker_id=marker_id,
+                frame=frame,
+                color=color,
+                ns=ns,
+            )
+        )
 
-        # Publish the ball marker
-        self.publish_marker(ball_marker)
- 
-    def publish_marker_array_from_points(self, points, marker_type=Marker.SPHERE, radius=0.01, frame="base", color=(1.0, 0.0, 0.0, 1.0)):
+    def get_box_marker(
+        self,
+        position=(0.0, 0.0, 0.0),
+        orientation=(0.0, 0.0, 0.0, 1.0),
+        dimensions=(1.0, 1.0, 1.0),
+        frame="base",
+        color=(0.0, 1.0, 0.0, 1.0),
+        id=0,
+        ns="cube",
+    ):
+        return self._create_marker(
+            marker_type=Marker.CUBE,
+            frame=frame,
+            ns=ns,
+            marker_id=id,
+            position=position,
+            orientation=orientation,
+            scale=dimensions,
+            color=color,
+        )
+
+    def publish_box(
+        self,
+        position=(0.0, 0.0, 0.0),
+        orientation=(0.0, 0.0, 0.0, 1.0),
+        dimensions=(1.0, 1.0, 1.0),
+        frame="base",
+        color=(0.0, 1.0, 0.0, 1.0),
+        id=0,
+        ns="cube",
+    ):
+        self.publish_marker(
+            self.get_box_marker(
+                position=position,
+                orientation=orientation,
+                dimensions=dimensions,
+                frame=frame,
+                color=color,
+                id=id,
+                ns=ns,
+            )
+        )
+
+    def get_text_marker(
+        self,
+        text="forgot to write smthng",
+        position=(0.0, 0.0, 0.0),
+        orientation=(0.0, 0.0, 0.0, 1.0),
+        dimensions=(1.0, 1.0, 1.0),
+        frame="base",
+        color=(1.0, 1.0, 1.0, 1.0),
+        id=0,
+        ns="text",
+    ):
+        scale = (0.0, 0.0, float(dimensions)) if np.ndim(dimensions) == 0 else dimensions
+        text_marker = self._create_marker(
+            marker_type=Marker.TEXT_VIEW_FACING,
+            frame=frame,
+            ns=ns,
+            marker_id=id,
+            position=position,
+            orientation=orientation,
+            scale=scale,
+            color=color,
+        )
+        text_marker.text = str(text)
+        return text_marker
+
+    def publish_text(
+        self,
+        text="forgot to write smthng",
+        position=(0.0, 0.0, 0.0),
+        orientation=(0.0, 0.0, 0.0, 1.0),
+        dimensions=(1.0, 1.0, 1.0),
+        frame="base",
+        color=(1.0, 1.0, 1.0, 1.0),
+        id=0,
+        ns="text",
+    ):
+        self.publish_marker(
+            self.get_text_marker(
+                text=text,
+                position=position,
+                orientation=orientation,
+                dimensions=dimensions,
+                frame=frame,
+                color=color,
+                id=id,
+                ns=ns,
+            )
+        )
+
+    def get_marker_array_from_points(
+        self,
+        points=(),
+        marker_type=Marker.SPHERE,
+        radius=0.01,
+        frame="base",
+        color=(1.0, 0.0, 0.0, 1.0),
+        ns="points",
+        id_offset=0,
+    ):
+        diameter = radius * 2.0
+        scale = (diameter, diameter, diameter)
         marker_array = MarkerArray()
-        for i, point in enumerate(points):
-            marker = Marker()
-            marker.header.frame_id = frame
-            marker.header.stamp = self.get_clock().now().to_msg()
-            marker.ns = "points"
-            marker.id = i
-            marker.type = marker_type
-            marker.action = Marker.ADD
-            marker.scale.x = radius * 2  # Diameter in x
-            marker.scale.y = radius * 2  # Diameter in y
-            marker.scale.z = radius * 2  # Diameter in z
-            marker.color.r = color[0]
-            marker.color.g = color[1]
-            marker.color.b = color[2]
-            marker.color.a = color[3]
+        marker_array.markers = [
+            self._create_marker(
+                marker_type=marker_type,
+                frame=frame,
+                ns=ns,
+                marker_id=id_offset + i,
+                position=point,
+                scale=scale,
+                color=color,
+            )
+            for i, point in enumerate(points)
+        ]
+        return marker_array
 
-            # Set the ball position
-            marker.pose.position = Point(x=point[0], y=point[1], z=point[2])
-            marker.pose.orientation.w = 1.0  # No rotation
-
-            marker_array.markers.append(marker)
-
-        self.publish_marker_array(marker_array) 
- 
+    def publish_marker_array_from_points(
+        self,
+        points=(),
+        marker_type=Marker.SPHERE,
+        radius=0.01,
+        frame="base",
+        color=(1.0, 0.0, 0.0, 1.0),
+        ns="points",
+        id_offset=0,
+    ):
+        self.publish_marker_array(
+            self.get_marker_array_from_points(
+                points=points,
+                marker_type=marker_type,
+                radius=radius,
+                frame=frame,
+                color=color,
+                ns=ns,
+                id_offset=id_offset,
+            )
+        )
+        
     def prepare_log_plots(self):
         self.figure_index = 0
 

@@ -19,14 +19,14 @@ class CustomTimer():
             **kwargs: Keyword arguments to pass to the function.
         """
         self.alarms.append((time_offset, true_period, disposable, function, args, kwargs))
-        self.trigger_times.append(time.time() + time_offset)
+        self.trigger_times.append(time.perf_counter() + time_offset)
         
     def step(self):
         """
         Check if any registered functions should be called based on the current time.
         """
         garbage = []
-        current_time = time.time()
+        current_time = time.perf_counter()
         for i, (time_offset, true_period, disposable, function, args, kwargs) in enumerate(self.alarms):
             if current_time >= self.trigger_times[i]:
                 function(*args, **kwargs)
